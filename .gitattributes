@@ -1,0 +1,5 @@
+# Keep LF everywhere: shell scripts run on Linux CI, WSL and QNX.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.bin binary
