@@ -1,0 +1,21 @@
+:root{
+  --bg:#070a10; --panel:#0e131d; --panel2:#131a27; --line:#222c3f; --txt:#e8edf6; --dim:#8b97ad; --dim2:#5d6a82;
+  --green:#22c55e; --amber:#f59e0b; --red:#ef4444; --blue:#38bdf8; --violet:#a78bfa;
+  --font: system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --mono: ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--txt);font-family:var(--font);
+  -webkit-user-select:none;user-select:none;overscroll-behavior:none}
+button{font:inherit;color:inherit;cursor:pointer}
+.btn{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:.7em 1.1em;font-weight:600;letter-spacing:.02em;
+  touch-action:manipulation}
+.btn:active{transform:scale(.97)}
+.btn.primary{background:var(--green);color:#03150a;border-color:transparent}
+.btn.warn{background:var(--amber);color:#201400;border-color:transparent}
+.btn.danger{background:var(--red);color:#fff;border-color:transparent}
+.dot{display:inline-block;width:.7em;height:.7em;border-radius:50%;background:var(--dim2);margin-right:.45em;vertical-align:baseline}
+.dot.on{background:var(--green);box-shadow:0 0 8px var(--green)}
+.dot.off{background:var(--red);box-shadow:0 0 8px var(--red)}
+.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+@keyframes flash{0%,100%{opacity:1}50%{opacity:.25}}

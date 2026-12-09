@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TETHER Station</title>
+<link rel="stylesheet" href="common.css">
+<style>
+body{display:flex;align-items:center;justify-content:center;min-height:100%;
+  background:radial-gradient(1200px 600px at 50% -10%,#16223a 0%,var(--bg) 60%);overflow:auto;user-select:text}
+.wrap{max-width:1040px;width:100%;padding:32px 20px}
+h1{font-size:clamp(34px,6vw,64px);letter-spacing:.28em;margin:0;font-weight:800}
+h1 span{color:var(--green)}
+.sub{color:var(--dim);margin:.6em 0 2em;font-size:clamp(14px,2vw,19px);max-width:46em;line-height:1.5}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
+a.card{display:block;background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:18px;
+  padding:22px;text-decoration:none;color:inherit;transition:.15s;position:relative;overflow:hidden}
+a.card:hover{border-color:var(--green);transform:translateY(-3px)}
+a.card h2{margin:0 0 .15em;font-size:24px} a.card .dev{color:var(--green);font-weight:700;font-size:13px;letter-spacing:.14em;text-transform:uppercase}
+a.card p{color:var(--dim);line-height:1.45;margin:.6em 0 0}
+.status{margin-top:24px;display:flex;gap:22px;flex-wrap:wrap;color:var(--dim);font-size:15px}
+.badge{display:inline-block;margin-top:26px;padding:.5em 1em;border:1px solid #2c3b57;border-radius:999px;color:#b9c6dd;font-size:13px;letter-spacing:.05em}
+code{font-family:var(--mono);color:#cfe1ff}
+.hint{margin-top:18px;color:var(--dim2);font-size:13px;line-height:1.5}
+</style></head><body>
+<div class="wrap">
+  <h1>TETHER<span>.</span></h1>
+  <div class="sub">Vehicle-side safety unit for remote-driven cars, running on QNX 8.0. This is the operator station: it carries video, commands and telemetry between the humans and the car, and lets you break the network on purpose.</div>
+  <div class="grid">
+    <a class="card" href="operator.html"><div class="dev">iPad / laptop</div><h2>Operator</h2><p>Drive the car: live video, tilt-to-steer, on-screen pedals, speed envelope and latency HUD. Falls back to a synthetic view with no camera.</p></a>
+    <a class="card" href="camera.html"><div class="dev">Phone</div><h2>Camera</h2><p>The vehicle's eye. Streams the rear camera as timestamped JPEG frames, or a synthetic camera rendered from telemetry.</p></a>
+    <a class="card" href="mission.html"><div class="dev">TV / big screen</div><h2>Mission control</h2><p>Map, stopping cone, latency chart, event log and the impairment panel: add delay, jitter and loss live.</p></a>
+    <a class="card" href="road.html"><div class="dev">Second screen</div><h2>Road view</h2><p>The car's road, full screen. Point the phone camera at it so the camera, the operator and the car tell one story (<code>?clean=1</code> hides the HUD).</p></a>
+  </div>
+  <div class="status mono"><span><span class="dot" id="dl"></span>vehicle link</span><span><span class="dot" id="dv"></span>vehicle video</span><span id="ops">operators 0</span><span id="cams">cameras 0</span></div>
+  <div class="badge">StVFernLV profile: 80 km/h cap &middot; approved-area geofence</div>
+  <div class="hint" id="hint"></div>
+</div>
+<script src="common.js"></script>
+<script>
+T.connect({role:'mission',id:'index',on:{status:s=>{
+  dl.className='dot '+(s.link_up?'on':'off'); dv.className='dot '+(s.video_up?'on':'off');
+  ops.textContent='operators '+s.operators.length; cams.textContent='cameras '+s.cameras.length;}}});
+document.getElementById('hint').innerHTML = location.protocol==='https:' ? '' :
+  'Phone camera and iPad tilt need HTTPS: open <code>https://&lt;this-host&gt;:8443/</code> and accept the self-signed certificate once per device.';
+</script></body></html>

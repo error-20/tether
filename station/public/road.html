@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TETHER Road</title>
+<link rel="stylesheet" href="common.css">
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#000;cursor:none}
+#cv{position:fixed;inset:0;width:100%;height:100%;display:block}
+#hud{position:fixed;inset:0;pointer-events:none;font-family:var(--font)}
+#modebar{position:absolute;left:0;right:0;top:0;height:1.1vmin;background:#8b93a7;transition:background .15s}
+#speed{position:absolute;left:2.4vmin;bottom:2.2vmin;display:flex;align-items:baseline;gap:1.2vmin;padding:1.2vmin 2vmin;background:rgba(0,0,0,.45);border-radius:2vmin;border:1px solid rgba(255,255,255,.14)}
+#kmh{font-size:11vmin;font-weight:800;line-height:1;font-variant-numeric:tabular-nums;min-width:2.4ch;text-align:right}
+#unit{font-size:2.6vmin;color:#c3cde0;letter-spacing:.1em}
+#vmax{font-size:3vmin;color:#c3cde0;font-variant-numeric:tabular-nums;margin-left:1.6vmin;padding-left:1.8vmin;border-left:1px solid rgba(255,255,255,.2)}
+#vmax b{color:#fff;font-size:4.4vmin}
+#mode{position:absolute;right:2.4vmin;bottom:2.2vmin;padding:1.2vmin 2.4vmin;border-radius:2vmin;font-size:4.4vmin;font-weight:800;letter-spacing:.12em;color:#04120a;background:#22c55e;border:1px solid rgba(255,255,255,.25)}
+#haz{position:absolute;left:50%;bottom:2.2vmin;transform:translateX(-50%);font-size:9vmin;color:#ffb020;text-shadow:0 0 2vmin #ff8a00;visibility:hidden;line-height:1}
+#mrm{position:absolute;left:0;right:0;top:12vmin;text-align:center;font-size:7vmin;font-weight:900;letter-spacing:.1em;color:#fff;background:rgba(220,38,38,.88);padding:1.6vmin 0;display:none;text-shadow:0 .3vmin 0 rgba(0,0,0,.4)}
+#mrm small{display:block;font-size:2.8vmin;font-weight:600;letter-spacing:.04em;opacity:.95;margin-top:.4vmin}
+#edge{position:absolute;inset:0;box-shadow:inset 0 0 0 1.4vmin rgba(255,160,0,.95);display:none}
+#link{position:absolute;left:2.4vmin;top:2.4vmin;font-size:2.2vmin;color:#c3cde0;background:rgba(0,0,0,.45);padding:.6vmin 1.4vmin;border-radius:1.2vmin}
+#wait{position:absolute;inset:0;display:none;align-items:center;justify-content:center;font-size:6vmin;font-weight:800;color:#ff9a8f;background:rgba(0,0,0,.55);letter-spacing:.08em}
+</style></head><body>
+<canvas id="cv"></canvas>
+<div id="hud">
+  <div id="modebar"></div>
+  <div id="link" class="mono">--</div>
+  <div id="speed"><span id="kmh">0</span><span id="unit">km/h</span><span id="vmax">limit <b id="vm">--</b></span></div>
+  <div id="haz">&#9888;</div>
+  <div id="mode">--</div>
+  <div id="mrm">MINIMAL RISK MANEUVER<small id="mrmWhy"></small></div>
+  <div id="edge"></div>
+  <div id="wait">NO TELEMETRY</div>
+</div>
+<script src="common.js"></script>
+<script>
+'use strict';
+/* TETHER road view: full-screen first-person render of the simulated car, for a TV/monitor.
+ * Point the phone that sits on the physical car at this screen: camera, operator and car then tell one story.
+ *   road.html            HUD (speed, v_max, mode bar, MRM banner, hazard indicator)
+ *   road.html?clean=1    no HUD at all (pure road, best for the camera)
+ *   road.html?dpr=1      cap the render resolution (default 1.5)
+ * Click or press F: full screen. Press H: toggle HUD.
+ */
+const $ = id => document.getElementById(id);
+const CLEAN = T.q.get('clean') === '1';
+const DPR = +(T.q.get('dpr') || 1.5);
+if (CLEAN) $('hud').style.display = 'none';
+const cv = $('cv'), ctx = cv.getContext('2d', { alpha: false });
+let tel = null, map = null, telAt = 0, hud = !CLEAN;
+
+const conn = T.connect({ role: 'mission', id: 'road', on: {
+  tel: m => { tel = m; telAt = performance.now(); },
+  map: m => { map = m; } } });
+
+function fit() {
+  const d = Math.min(window.devicePixelRatio || 1, DPR), w = Math.round(innerWidth * d), h = Math.round(innerHeight * d);
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+}
+addEventListener('resize', fit); fit();
+document.addEventListener('click', () => { if (!document.fullscreenElement) document.documentElement.requestFullscreen && document.documentElement.requestFullscreen().catch(() => { }); else document.exitFullscreen(); });
+addEventListener('keydown', e => {
+  if (e.key === 'f' || e.key === 'F') document.documentElement.requestFullscreen && document.documentElement.requestFullscreen().catch(() => { });
+  if ((e.key === 'h' || e.key === 'H') && !CLEAN) { hud = !hud; $('hud').style.display = hud ? 'block' : 'none'; }
+});
+T.wakeLock();
+
+// TEL arrives at ~20 Hz; dead-reckon between samples so the road scrolls smoothly at 60 fps (kinematic bicycle, wheelbase 2.7 m).
+const WHEEL = 2.7, MAX_EXTRAP = 0.12;
+function pose(now) {
+  if (!tel) return null;
+  const dt = Math.min(MAX_EXTRAP, Math.max(0, (now - telAt) / 1000)), v = tel.v || 0;
+  const hdg = tel.hdg + v / WHEEL * Math.tan(tel.steer || 0) * dt * 0.5;
+  return Object.assign({}, tel, { x: tel.x + Math.cos(hdg) * v * dt, y: tel.y + Math.sin(hdg) * v * dt, hdg: tel.hdg + v / WHEEL * Math.tan(tel.steer || 0) * dt });
+}
+
+let lastMode = null, lastKmh = null, lastVm = null, lastLink = '';
+function updateHud(now) {
+  const stale = !tel || now - telAt > 1000;
+  $('wait').style.display = stale ? 'flex' : 'none';
+  $('wait').textContent = !conn.open ? 'CONNECTING TO STATION...' : !tel ? 'WAITING FOR VEHICLE TELEMETRY' : 'TELEMETRY LOST';
+  if (!tel) return;
+  const mi = T.modeInfo(tel.mode), kmh = Math.round(T.kmh(tel.v)), vm = Math.round(T.kmh(tel.v_max));
+  if (tel.mode !== lastMode) {
+    lastMode = tel.mode; $('modebar').style.background = mi.color; const m = $('mode'); m.textContent = mi.label; m.style.background = mi.color;
+    m.style.color = (tel.mode === 'MRM' || tel.mode === 'SAFE_STOP') ? '#fff' : '#04120a';
+  }
+  if (kmh !== lastKmh) { lastKmh = kmh; $('kmh').textContent = kmh; }
+  if (vm !== lastVm) { lastVm = vm; $('vm').textContent = vm + ' km/h'; }
+  const mrm = tel.mode === 'MRM' || tel.mode === 'SAFE_STOP';
+  $('mrm').style.display = mrm ? 'block' : 'none';
+  if (mrm) $('mrmWhy').textContent = tel.mrm_reason ? String(tel.mrm_reason) : 'vehicle is stopping itself';
+  const blink = Math.floor(now / 250) % 2 === 0;           // 2 Hz, same as the physical car's hazard LEDs
+  $('haz').style.visibility = tel.hazard && blink ? 'visible' : 'hidden';
+  $('edge').style.display = tel.hazard && blink ? 'block' : 'none';
+  const lat = tel.lat || {}, s = 'src ' + (tel.src || '--') + '  g2g ' + T.fmt(lat.g2g) + ' ms  total ' + T.fmt(lat.total) + ' ms';
+  if (s !== lastLink) { lastLink = s; $('link').textContent = s; }
+}
+
+function frame(now) {
+  fit();
+  const p = pose(now);
+  T.drawSynthetic(ctx, cv.width, cv.height, p, map, { noHood: true });
+  if (hud) updateHud(now);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body></html>
