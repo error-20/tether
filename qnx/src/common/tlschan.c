@@ -32,6 +32,8 @@
 #include <openssl/x509v3.h>
 
 #define RBUF 65536
+#define MAX_LINE 8192          /* docs/PROTOCOL.md 5.1 / 6.4 */
+#define HANDSHAKE_MS 3000      /* hard deadline for the whole handshake */
 
 struct tls_chan {
     char host[128], name[64];
@@ -43,6 +45,8 @@ struct tls_chan {
     char rbuf[RBUF];
     size_t rlen;
     unsigned failures, connects;
+    uint64_t last_rx_ms;
+    int rx_timeout_ms;      /* 0 = off; link: 3000 (PONGs arrive every 100 ms) */
     char tls_info[64];
 };
 
@@ -112,12 +116,15 @@ static int tcp_connect(tls_chan_t *c)
     if (err) { close(fd); return -1; }
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));   /* small control messages */
-    /* handshake in blocking mode with a timeout, then back to non-blocking */
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
-    struct timeval tv = { 1, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    return fd;
+    /* keepalive: a silently dead path (no RST) is detected in ~11 s */
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#ifdef TCP_KEEPIDLE
+    int idle = 5, intvl = 2, cnt = 3;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#endif
+    return fd;   /* stays non-blocking: the handshake runs against a deadline */
 }
 
 static void try_connect(tls_chan_t *c)
@@ -131,7 +138,18 @@ static void try_connect(tls_chan_t *c)
     SSL_set_fd(ssl, fd);
     SSL_set_tlsext_host_name(ssl, c->name);
     SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-    if (SSL_set1_host(ssl, c->name) != 1 || SSL_connect(ssl) != 1) {
+    int hs = SSL_set1_host(ssl, c->name) == 1 ? 0 : -1;
+    uint64_t deadline = now_ms() + HANDSHAKE_MS;
+    while (hs == 0) {
+        int r = SSL_connect(ssl);
+        if (r == 1) { hs = 1; break; }
+        int e = SSL_get_error(ssl, r);
+        int64_t left = (int64_t)(deadline - now_ms());
+        if ((e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) || left <= 0) { hs = -1; break; }
+        struct pollfd pf = { fd, e == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, 0 };
+        poll(&pf, 1, (int)(left < 100 ? left : 100));
+    }
+    if (hs != 1) {
         c->failures++;
         long vr = SSL_get_verify_result(ssl);
         tlog("TLS handshake with %s:%d refused (%s)", c->host, c->port,
@@ -140,8 +158,8 @@ static void try_connect(tls_chan_t *c)
         SSL_free(ssl); close(fd);
         return;
     }
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
     c->ssl = ssl; c->fd = fd; c->rlen = 0; c->connects++;
+    c->last_rx_ms = now_ms();
     snprintf(c->tls_info, sizeof(c->tls_info), "%s %s", SSL_get_version(ssl), SSL_get_cipher_name(ssl));
     tlog("connected to station %s:%d over %s, station certificate verified (%s)",
          c->host, c->port, c->tls_info, c->name);
@@ -157,18 +175,39 @@ int tls_chan_service(tls_chan_t *c, int timeout_ms)
         struct pollfd pf = { c->fd, POLLIN, 0 };
         poll(&pf, 1, timeout_ms);
     }
-    /* pull everything available into the line buffer */
+    /* pull what is available into the line buffer */
     for (;;) {
-        if (c->rlen >= RBUF - 1) { drop(c, "oversized message"); return 0; }
+        if (c->rlen >= RBUF - 1) {
+            /* full of complete lines: let the caller consume them first */
+            if (memchr(c->rbuf, '\n', c->rlen)) break;
+            drop(c, "oversized message"); return 0;
+        }
         int n = SSL_read(c->ssl, c->rbuf + c->rlen, (int)(RBUF - 1 - c->rlen));
-        if (n > 0) { c->rlen += (size_t)n; continue; }
+        if (n > 0) { c->rlen += (size_t)n; c->last_rx_ms = now_ms(); continue; }
         int e = SSL_get_error(c->ssl, n);
         if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) break;
         drop(c, e == SSL_ERROR_ZERO_RETURN ? "closed by station" : "TLS error");
         return 0;
     }
+    /* a line longer than MAX_LINE is a protocol violation: drop, never truncate */
+    {
+        size_t start = 0;
+        for (;;) {
+            char *nl = memchr(c->rbuf + start, '\n', c->rlen - start);
+            size_t L = nl ? (size_t)(nl - (c->rbuf + start)) : c->rlen - start;
+            if (L > MAX_LINE) { drop(c, "line longer than 8 KiB"); return 0; }
+            if (!nl) break;
+            start += L + 1;
+        }
+    }
+    if (c->rx_timeout_ms > 0 && now_ms() - c->last_rx_ms > (uint64_t)c->rx_timeout_ms) {
+        drop(c, "nothing received: peer silent or path dead");
+        return 0;
+    }
     return 1;
 }
+
+void tls_chan_set_rx_timeout(tls_chan_t *c, int ms) { if (c) c->rx_timeout_ms = ms; }
 
 int tls_chan_readline(tls_chan_t *c, char *out, size_t len)
 {
@@ -208,7 +247,8 @@ int tls_chan_sendf(tls_chan_t *c, const char *fmt, ...)
         drop(c, "write failed");
         return -1;
     }
-    return off == n ? n : -1;
+    if (off != n) { drop(c, "partial write (would garble framing)"); return -1; }
+    return n;
 }
 
 int tls_chan_connected(const tls_chan_t *c) { return c && c->ssl != NULL; }

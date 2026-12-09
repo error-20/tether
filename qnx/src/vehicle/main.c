@@ -27,31 +27,37 @@ static uint8_t g_esp_key[32];
 static int g_esp_key_ok;
 static char g_esp_nonce[9] = "00000000";
 
-/* Mirror packet to the ESP32, authenticated with the ESP32's current nonce. */
-static void mirror_send(int fd, uint32_t unused_seq, const tether_vstate_t *st)
+static void mac16(const char *msg, size_t n, char out[33])
 {
-    /* The ESP32 accepts only strictly increasing seq (no replay window), so
-     * the seq must keep increasing across restarts of THIS process: derive it
-     * from the wall clock in 20 ms units (the 50 Hz rate), never below the last.
-     * It wraps every ~2.7 years; an ESP32 reboot resets both sides. */
-    static uint32_t last;
-    (void)unused_seq;
-    uint32_t seq = (uint32_t)(tether_wall_ms() / 20ull);
-    if (seq <= last) seq = last + 1;
-    last = seq;
-    char payload[128], mac[33], line[200];
-    int n = snprintf(payload, sizeof(payload), "V %u %.3f %.4f %d %s", seq, st->v, st->steer,
-                     st->hazard ? 1 : 0, tether_src_name((tether_src_t)st->src));
-    char msg[180];
-    int m = snprintf(msg, sizeof(msg), "V\n%s\n%s", g_esp_nonce, payload);
     uint8_t d[32];
-    thmac_sha256(g_esp_key, 32, msg, (size_t)m, d);
-    thex(d, 16, mac);
-    int k = snprintf(line, sizeof(line), "%.*s |E %s %s", n, payload, g_esp_nonce, mac);
-    send(fd, line, (size_t)k, 0);
+    thmac_sha256(g_esp_key, 32, msg, n, d);
+    thex(d, 16, out);
 }
 
-/* S <seq_echo> <rssi> <battery_mv> <nonce>: learn the ESP32's nonce. */
+/* Mirror packet to the ESP32 (docs/PROTOCOL.md 5.2, 6.3), authenticated with
+ * the ESP32's current nonce. seq is the wall clock in 20 ms units, 64-bit: it
+ * keeps increasing across restarts of this process and never wraps in practice;
+ * the ESP32 also rejects anything that is not fresh against its own clock. */
+static void mirror_send(int fd, const tether_vstate_t *st)
+{
+    static unsigned long long last;
+    unsigned long long seq = tether_wall_ms() / 20ull;
+    if (seq <= last) seq = last + 1;
+    last = seq;
+    char payload[128], msg[200], mac[33], line[240];
+    int n = snprintf(payload, sizeof(payload), "V %llu %.3f %.4f %d %s", seq,
+                     isfinite(st->v) ? st->v : 0.0, isfinite(st->steer) ? st->steer : 0.0,
+                     st->hazard ? 1 : 0, tether_src_name((tether_src_t)st->src));
+    if (n < 0 || n >= (int)sizeof(payload)) return;
+    int m = snprintf(msg, sizeof(msg), "V\n%s\n%s", g_esp_nonce, payload);
+    if (m < 0 || m >= (int)sizeof(msg)) return;
+    mac16(msg, (size_t)m, mac);
+    int k = snprintf(line, sizeof(line), "%s |E %s %s", payload, g_esp_nonce, mac);
+    if (k > 0 && k < (int)sizeof(line)) send(fd, line, (size_t)k, 0);
+}
+
+/* S <seq_echo> <rssi> <mv> <nonce> |E <mac>: the nonce is learned ONLY from an
+ * authenticated status packet (round-2 audit: a spoofed S could stall the car). */
 static void mirror_poll(int fd)
 {
     char b[256];
@@ -59,9 +65,21 @@ static void mirror_poll(int fd)
         ssize_t n = recv(fd, b, sizeof(b) - 1, 0);
         if (n <= 0) return;
         b[n] = 0;
-        unsigned seq; int rssi, mv; char nonce[16];
-        if (sscanf(b, "S %u %d %d %15s", &seq, &rssi, &mv, nonce) == 4 && strlen(nonce) == 8) {
-            if (strcmp(nonce, g_esp_nonce) != 0) tlog("ESP32 nonce %s (car rebooted or first contact)", nonce);
+        char *t = strstr(b, " |E ");
+        if (!t) continue;
+        char macs[40] = "";
+        if (sscanf(t + 4, "%39s", macs) != 1 || strlen(macs) != 32) continue;
+        *t = 0;
+        char msg[300], want[33];
+        int m = snprintf(msg, sizeof(msg), "S\n%s", b);
+        if (m < 0 || m >= (int)sizeof(msg)) continue;
+        mac16(msg, (size_t)m, want);
+        unsigned diff = 0;
+        for (int k = 0; k < 32; k++) diff |= (unsigned)(want[k] ^ macs[k]);
+        if (diff) continue;
+        unsigned long long seq; int rssi, mv; char nonce[16];
+        if (sscanf(b, "S %llu %d %d %15s", &seq, &rssi, &mv, nonce) == 4 && strlen(nonce) == 8) {
+            if (strcmp(nonce, g_esp_nonce) != 0) tlog("ESP32 nonce %s (authenticated; car rebooted or first contact)", nonce);
             memcpy(g_esp_nonce, nonce, 9);
         }
     }
@@ -154,7 +172,7 @@ int main(int argc, char **argv)
             tether_vehicle_step(&st, &eff, &prof, dt);
             if (mirror >= 0 && (++mirror_seq & 1) == 0) {   /* 50 Hz, non-blocking */
                 mirror_poll(mirror);
-                mirror_send(mirror, mirror_seq / 2, &st);
+                mirror_send(mirror, &st);
             }
             continue;
         }

@@ -41,7 +41,7 @@ h1{margin:0;font-size:1.05rem;letter-spacing:.2em}
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
-const CAM_ID = (T.q.get('id') || 'phone1').replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 24) || 'phone1';
+const CAM_ID = (T.q.get('id') || 'phone1').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 15) || 'phone1';
 $('cid').textContent = CAM_ID;
 const W = 640, H = 360, FPS = +(T.q.get('fps') || 20), QUALITY = +(T.q.get('q') || 0.6);
 const video = $('preview'), cv = $('cv'), cctx = cv.getContext('2d'), syn = $('synth'), sctx = syn.getContext('2d');

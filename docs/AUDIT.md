@@ -75,3 +75,26 @@ Every fix was re-validated with the same probes that confirmed the flaw. The pro
 - **Display latency** at the operator is bounded by the car-measured loops, not measured by the car directly. The video loop includes an extra car → camera leg, which is conservative.
 - **The ESP32 firmware has not been compiled or run on a board** here. Its logic is verified by the 1:1 simulator and cross-checked against the OpenSSL CLI.
 - **QEMU on a busy laptop is not a real-time platform**; delays under host load cause fail-safe stops (documented in README).
+
+## Round 2 (2026-12-10): audit of the code added after round 1
+
+A fresh independent auditor, given the code but not our conclusions, reviewed the TLS channel, the ESP32 authentication, the camera timestamp echo, the event-drop counter and the related tooling. Every finding was reproduced **on the real repository build** with our own harness before it was fixed, then re-validated with the same probe.
+
+| Sev. | Finding | Reproduced (before) | Fix | Re-validated (after) |
+|---|---|---|---|---|
+| High | **H1** `EVENTS_DROPPED` made the recorder treat queued events as retry duplicates | 255 events queued during a recorder outage → **1** written, "45 dropped" | the recorder de-duplicates only an exact retry (same `lseq`) | 255 of 255 written plus an accurate drop record |
+| High | **H2** car-measured floors were optional: a client omitting the echoes got no floor; G2G lines without frames kept the video-loss MRM from firing | echo omitted: total 546 → 95 ms, `v_max` 8.1 → 17.8 m/s | the command loop, the video loop (`vloop`, now its own window) and the RTT are **mandatory** for valid latency; missing ones mean no arming, or an MRM | echo omitted → MRM "latency unknown"; G2G without frames → MRM "operator video lost" |
+| High | **H3** the station allowed 24-character ids and the vehicle truncated them to 15 | a *different* station id acted as controller (speed 1.4 → 2.9 m/s) | one grammar `[A-Za-z0-9_-]{1,15}` on both sides; reject, never truncate | the 17-character and dotted ids are rejected; no other id gains control |
+| Medium | **M1** a non-controlling station's commands diluted the uplink window | controller 500 ms: total 597 → 96 ms, `v_max` 7.4 → 17.8 | only the controller's commands (or anyone's while unarmed) feed the latency windows; the station caps `cmd` at 100 Hz per client | the flood cannot lower the envelope (it ended in a fail-safe stop) |
+| Medium | **M2** the ESP32 accepted delayed replays (`seq > last` only) | simulator: held-back valid packets, delivered after a 2 s jam, cleared the failsafe | freshness window against the ESP32's own clock; 64-bit seq | see the simulator self-test |
+| Medium | **M3** station pre-authentication DoS (8 MB per socket before `hello`, unlimited TLS connections, plain HTTP on the LAN) | auditor: 60 sockets → 1.19 GB RSS; 10,201 idle TLS connections | 4 KiB before `hello`; TLS handshake timeout 5 s, 16 connections, 4 pending per IP; plain HTTP on 127.0.0.1 only | see the station checks |
+| Medium | **M4** blocking handshake (per-byte timeout), no half-open detection, garbled partial writes | trickling peer stalled `tether-link` 32 s | non-blocking handshake with a 3 s overall deadline; TCP keepalive; 3 s receive timeout on the link; a partial write drops the connection; line > 8 KiB drops it | trickling peer cut off at ~3 s; the link keeps reconnecting |
+| Low | L1 32-bit ESP32 seq wrapped in 81 days | computed | 64-bit seq | code |
+| Low | L2 unauthenticated packets set the ESP32 reply address; a spoofed `S` could set the vehicle's nonce | auditor | the reply address is set only by MAC-valid packets; `S` packets are signed and the vehicle accepts a nonce only from a valid `S` | simulator self-test; code |
+| Low | L3 nonce drawn before Wi-Fi | auditor (speculative) | drawn after Wi-Fi is up, mixed with `micros()` | code |
+| Low | L4 a buffer full of complete lines counted as oversize | code | complete lines are consumed first | code |
+| Low | L5 10-year certificates, no revocation | code | leaf 825 days, CA 5 years (revocation remains a stated limit) | code |
+| Low | L6 `vehicle.key` group-readable | code | 0600 root (link and video load it before dropping privileges) | image build |
+| Low | L7 `gen-pki.sh` chmod on any directory | code | only on a directory it created | code |
+| Low | L8 `stop-qemu.sh` could signal a non-QEMU pid | auditor | signals a pid only after checking that it is a qemu-system process with Tether's forwarding rule | code |
+| Low | L9 the policy review parsed one rule shape | auditor (speculative) | any vehicle-channel rule outside the understood forms now fails the review; the runtime check on the secure image remains the gate | `secpol_review.py` |

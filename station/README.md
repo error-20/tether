@@ -6,11 +6,11 @@ Node 18+, **no npm dependencies**. Carries video, commands and telemetry between
 
 ```
 sh scripts/gen-pki.sh                   # once: creates <repo>/pki (CA, station and vehicle certificates, esp32.key; gitignored, never overwritten)
-node station/server.js                  # HTTPS :8443, HTTP :8080, TLS 1.3 link :47000, TLS 1.3 video :47001
+node station/server.js                  # HTTPS :8443, HTTP 127.0.0.1:8080 (loopback only), TLS 1.3 link :47000, TLS 1.3 video :47001
 node tools/mock-vehicle.js              # optional: fake vehicle (TLS client, same PKI), no QNX needed
 ```
 
-Flags: `--https-port 8443 --http-port 8080 --link-port 47000 --video-port 47001 --bind 0.0.0.0 --pki <dir> --token <hex>` (`--udp-link` / `--udp-video` are accepted as old names of `--link-port` / `--video-port`; the vehicle channels are TCP/TLS now).
+Flags: `--https-port 8443 --http-port 8080 --link-port 47000 --video-port 47001 --bind 0.0.0.0 --http-bind 127.0.0.1 --pki <dir> --token <hex>` (`--udp-link` / `--udp-video` are accepted as old names of `--link-port` / `--video-port`; the vehicle channels are TCP/TLS now).
 
 ## Security (docs/PROTOCOL.md section 4, docs/AUDIT.md)
 
@@ -18,6 +18,9 @@ Flags: `--https-port 8443 --http-port 8080 --link-port 47000 --video-port 47001 
 * **Browser access.** The station creates a random session token at start-up (or takes `--token`) and writes it to `station/.token` (mode 600, gitignored). Open the URLs it prints: they end in `?k=<token>`. The pages remember the token and keep it in links between pages; the `hello` message must carry it, otherwise the socket is closed with code 4401. `/api/events` and `/api/report` need the token as well (`?k=`). A WebSocket whose `Origin` is not the page's own host is refused, and a connected id cannot be reused by another client (`id in use`).
 * **Latency.** The camera page puts the newest TEL `tv` in every frame header and the operator page returns it with each displayed frame (`g2g` message field `tv`); the station forwards `G2G <frame> <g2g> <cam> <tv_cap>`, so the car also times the video loop itself (PROTOCOL 5.3). The operator page echoes the newest TEL `tv` in every command so the car can time the whole loop itself; the station accepts `g2g` only from the operator in control. `tools/autodrive.js` and `tools/impairment-matrix.js` read the token from `station/.token` (or `--token`).
 * **Regulatory view.** The operator and mission pages show `v_adapt` (StVFernLV Annex 1 section 2.6.3) next to `v_max`, the latency sum, and the section 2.6.5 alert when it exceeds 200 ms.
+* **Plain HTTP is loopback-only (protocol 6.4).** The HTTP server binds to `127.0.0.1` by default (`--http-bind <addr>` overrides it, e.g. `--http-bind 0.0.0.0`, which exposes an unencrypted token-bearing page to the LAN; do not). **LAN devices (iPad, phones, TV) must use HTTPS on 8443, or `lan-proxy.js` on 9443.** The laptop itself can use `http://localhost:8080`.
+* **Id grammar (6.1).** Station ids are `[A-Za-z0-9_-]{1,15}` everywhere (`hello` id, `handover` target, `g2g` camera id). The station refuses anything else with `{type:"error", error:"bad id"}` (a bad `hello` id also closes the socket, code 4400); it never clips or rewrites an id. The pages sanitise their own ids (`?id=`) to this grammar.
+* **Resource limits (6.4).** Vehicle TLS servers: handshake timeout 5 s, at most 16 connections, at most 4 not-yet-authenticated connections per source IP. HTTPS: handshake timeout 5 s. WebSocket: a socket may send at most 4 KiB before its authenticated `hello` (more closes it, code 1009, so a 7 MB frame never gets buffered), an unauthenticated socket is closed after 5 s, and `cmd` is capped at 100 per second per client (excess dropped, counted in `counters.cmd_rate`; a normal 50 Hz stream is untouched). `node tools/station-hardening-check.js --http-port <p> --link-port <p> [--pid <pid>]` probes all of these.
 If `8080` is taken (WSL's `wslrelay` often owns `127.0.0.1:8080`), pass `--http-port 8090`.
 
 On start it prints the LAN URLs (with the session token). The first run generates a self-signed certificate in `station/certs/` with `openssl` (Git for Windows ships one) for every LAN IP; it regenerates if your IPs change.

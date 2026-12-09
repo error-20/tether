@@ -116,7 +116,7 @@ static void send_tel(int fd, const tether_status_t *s)
         "\"v_max\":%.3f,\"v_cap\":%.3f,\"mode\":\"%s\",\"src\":\"%s\",\"hazard\":%s,"
         "\"lat\":{\"g2g\":%.0f,\"up\":%.0f,\"total\":%.0f,\"p95\":%.0f,\"age\":%.0f,\"stale\":%s,"
         "\"g2g_p95\":%.0f,\"up_p95\":%.0f,\"cam\":%.0f,\"act\":%.0f,\"thr\":%.0f,\"rtt\":%.0f,"
-        "\"trend\":%.0f,\"pred\":%.0f,\"ahead\":%.0f,\"used\":%.0f,\"ant\":\"%s\",\"loop\":%.0f,\"floor\":\"%s\"},\"cov_n\":%u,"
+        "\"trend\":%.0f,\"pred\":%.0f,\"ahead\":%.0f,\"used\":%.0f,\"ant\":\"%s\",\"loop\":%.0f,\"vloop\":%.0f,\"floor\":\"%s\"},\"cov_n\":%u,"
         "\"d_free\":%.1f,\"d_cam\":%.1f,\"d_obs\":%.1f,\"d_fence\":%.1f,"
         "\"clamp\":%s,\"in_fence\":%s,\"op\":\"%s\",\"cmd_age\":%.0f,\"armed\":%s,"
         "\"mrm_reason\":\"%s\",\"seq\":%u,\"odo\":%.1f,\"a_brake\":%.2f,\"collisions\":%u,"
@@ -129,7 +129,8 @@ static void send_tel(int fd, const tether_status_t *s)
         FIN(s->lat.g2g_p95), FIN(s->lat.up_p95), P.t_camera_ms, P.t_actuation_ms, P.lat_mrm_ms, FIN(g_rtt),
         FIN(s->anticip.trend), s->anticip.pred > 0 ? FIN(s->anticip.pred) : FIN(total), FIN(s->anticip.ahead),
         s->anticip.used > 0 ? FIN(s->anticip.used) : FIN(total), tether_ant_name((tether_ant_t)s->anticip.ant),
-        FIN(s->lat.loop_ms), s->lat.floor == 1 ? "loop" : s->lat.floor == 2 ? "rtt" : "", g_cov_n,
+        FIN(s->lat.loop_ms), FIN(s->lat.vloop_ms),
+        s->lat.floor == 1 ? "loop" : s->lat.floor == 2 ? "rtt" : s->lat.floor == 3 ? "vloop" : "", g_cov_n,
         FIN(s->env.d_free), FIN(s->env.d_cam), FIN(d_obs), FIN(d_fence),
         s->env.clamped ? "true" : "false", s->env.in_fence ? "true" : "false", op_esc, cmd_age,
         s->armed ? "true" : "false", tether_mrm_reason_name((tether_mrm_reason_t)s->mrm_reason),
@@ -185,8 +186,13 @@ static void handle(int fd, char *line)
         m.hdr.type = TMSG_OPCMD;
         unsigned seq;
         unsigned long long echo = 0;
-        int got = sscanf(line + 4, "%u %lf %lf %lf %lf %15s %llu", &seq, &m.cmd.throttle, &m.cmd.brake,
-                         &m.cmd.steer, &m.op_delay_ms, m.station, &echo);
+        char id[64] = "";
+        int got = sscanf(line + 4, "%u %lf %lf %lf %lf %63s %llu", &seq, &m.cmd.throttle, &m.cmd.brake,
+                         &m.cmd.steer, &m.op_delay_ms, id, &echo);
+        /* round-2 audit H3: an id longer than 15 characters is rejected, never
+         * truncated (truncation let a different station id act as controller) */
+        if (got >= 6 && valid_id(id)) snprintf(m.station, sizeof(m.station), "%s", id);
+        else m.station[0] = 0;
         /* Every field must be finite and in range (audit: "nan" passed %lf and
          * disabled the limiter). A bad command is dropped, never forwarded. */
         if (got < 6 || !valid_id(m.station) ||
@@ -198,7 +204,10 @@ static void handle(int fd, char *line)
             return;
         }
         m.seq = seq;
-        env_call(&m, sizeof(m), &st);
+        if (env_call(&m, sizeof(m), &st) != 0) return;
+        /* round-2 audit M1: a non-controlling station must not dilute the
+         * controller's latency windows */
+        if (st.armed && strcmp(st.op, m.station) != 0) return;
         if (g_lat < 0) g_lat = lat_open(1);
         /* uplink = what the station measured + half the round trip the CAR measured */
         double up = m.op_delay_ms + (g_rtt >= 0 ? g_rtt / 2.0 : 0.0);
@@ -225,14 +234,18 @@ static void handle(int fd, char *line)
         tmsg_station_t m;
         memset(&m, 0, sizeof(m));
         m.hdr.type = TMSG_ARM;
-        if (sscanf(line + 4, "%15s", m.a) == 1 && valid_id(m.a)) env_call(&m, sizeof(m), &st);
+        char a[64] = "";
+        if (sscanf(line + 4, "%63s", a) == 1 && valid_id(a)) { snprintf(m.a, sizeof(m.a), "%s", a); env_call(&m, sizeof(m), &st); }
         else g_bad_input++;
     } else if (!strncmp(line, "HANDOVER ", 9)) {
         tmsg_station_t m;
         memset(&m, 0, sizeof(m));
         m.hdr.type = TMSG_HANDOVER;
-        if (sscanf(line + 9, "%15s %15s", m.a, m.b) == 2 && valid_id(m.a) && valid_id(m.b)) env_call(&m, sizeof(m), &st);
-        else g_bad_input++;
+        char a[64] = "", b[64] = "";
+        if (sscanf(line + 9, "%63s %63s", a, b) == 2 && valid_id(a) && valid_id(b)) {
+            snprintf(m.a, sizeof(m.a), "%s", a); snprintf(m.b, sizeof(m.b), "%s", b);
+            env_call(&m, sizeof(m), &st);
+        } else g_bad_input++;
     } else if (!strncmp(line, "INJECT ", 7)) {
         tmsg_inject_t m;
         memset(&m, 0, sizeof(m));
@@ -273,6 +286,7 @@ int main(int argc, char **argv)
         sleep(5);
         return 1;
     }
+    tls_chan_set_rx_timeout(g_tc, 3000);   /* PONGs arrive every 100 ms: 3 s of silence = dead path */
     int fd = 0;   /* unused: kept for the helpers' signatures */
     if (rt_drop_privileges(uid) != 0) tlog("drop privileges to %d failed", uid);
     char d[96]; rt_describe(d, sizeof(d));

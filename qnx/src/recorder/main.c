@@ -179,7 +179,7 @@ int main(int argc, char **argv)
                 if (last[i].pid == who && who) { slot = i; break; }
                 if (!last[i].pid) freeslot = i;
             }
-            if (slot >= 0 && m.ev.lseq && m.ev.lseq <= last[slot].lseq) {
+            if (slot >= 0 && m.ev.lseq && m.ev.lseq == last[slot].lseq) {   /* exact retry only */
                 tipc_reply(srv, info.rcvid, &last[slot].seq, sizeof(last[slot].seq));
                 continue;
             }

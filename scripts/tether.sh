@@ -8,6 +8,7 @@
 #   scripts/tether.sh verify    tether-verify on the target's hash-chained event log
 #   scripts/tether.sh report    fetch the event log and build report.html (tools/trip-report.js)
 #   scripts/tether.sh down      stop the VM and the station started by this script
+#   scripts/tether.sh preflight recording readiness check (host, PKI, QNX, station, TLS, devices)
 #
 # Environment: HTTP_PORT (8090), HTTPS_PORT (8443), SSH_PORT (2240), VM (~/tether-vm), QNX_SDP (~/qnx800).
 # Only the VM from $VM/qemu.pid is ever stopped; other QEMU VMs are never touched.
@@ -56,11 +57,15 @@ build() {
   local img="$VM/output/ifs.bin" disk="$VM/output/disk-qemu.vmdk" stale=0
   if [ ! -f "$img" ] || [ ! -f "$disk" ]; then stale=1
   elif [ -n "$(find "$QNX/build/qnx-x86_64" -type f -newer "$disk" -print -quit 2>/dev/null)" ] ||
-       [ -n "$(find "$QNX/target" -type f \( -name '*.xml' -o -name '*.conf' -o -name 'tether-start.sh' \) -newer "$disk" -print -quit)" ]; then stale=1; fi
+       [ -n "$(find "$QNX/target" -type f \( -name '*.xml' -o -name '*.conf' -o -name '*.pol' -o -name 'tether-start.sh' \) -newer "$disk" -print -quit)" ] ||
+       [ -n "$(find "$ROOT/pki" -type f -newer "$disk" -print -quit 2>/dev/null)" ] ||
+       [ "$(cat "$VM/secpol.mode" 2>/dev/null)" != "${SECPOL:-no}" ]; then stale=1; fi
   if [ "$stale" = 1 ]; then
     if vm_running; then say "image is stale: stopping the VM to rebuild"; "$QNX/target/stop-qemu.sh" "$VM"; sleep 1; fi
     say "building the QNX image"
+    say "secpol mode: ${SECPOL:-no} (SECPOL=secure for the 'root refused' shot)"
     "$QNX/target/build-image.sh" "$VM" 2>&1 | grep -E 'error|warning|image built|No such' ; [ "${PIPESTATUS[0]}" -eq 0 ] || die "image build failed"
+    echo "${SECPOL:-no}" > "$VM/secpol.mode"
   else
     say "image is up to date"
   fi
@@ -206,6 +211,7 @@ case "$c" in
   verify) cmd_verify "$@" ;;
   report) cmd_report "$@" ;;
   down) cmd_down "$@" ;;
+  preflight) exec "$ROOT/scripts/preflight.sh" "$@" ;;
   ""|-h|--help|help) usage ;;
   *) usage; exit 2 ;;
 esac

@@ -18,4 +18,6 @@ int  tls_chan_sendf(tls_chan_t *c, const char *fmt, ...) __attribute__((format(p
 int  tls_chan_connected(const tls_chan_t *c);
 unsigned tls_chan_failures(const tls_chan_t *c);   /* refused handshakes */
 const char *tls_chan_info(const tls_chan_t *c);    /* "TLSv1.3 TLS_AES_256_GCM_SHA384" */
+/* Drop and reconnect if nothing arrives for ms (0 = off). */
+void tls_chan_set_rx_timeout(tls_chan_t *c, int ms);
 #endif

@@ -1,18 +1,23 @@
 /*
  * TETHER ESP32 RC car: executes the "V" stream from the QNX tether-vehicle safety unit.
- * Contract: docs/PROTOCOL.md sections 1b and 5.2.
+ * Contract: docs/PROTOCOL.md sections 1b, 5.2 and 6.3.
  *
  *   QNX -> car   V <seq> <v_mps> <steer_rad> <hazard 0/1> <src> |E <nonce> <mac>   (UDP, port 4210, ~50 Hz)
- *   car -> QNX   S <seq_echo> <rssi_dbm> <battery_mv> <nonce>                      (UDP to the sender, 10 Hz)
+ *   car -> QNX   S <seq_echo> <rssi_dbm> <battery_mv> <nonce> |E <mac>             (UDP to the sender, 10 Hz)
  *
- *   nonce = 8 hex characters from esp_random() at boot; mac = first 16 bytes (32 hex) of
- *   HMAC-SHA256(TETHER_ESP32_KEY, "V\n" + nonce + "\n" + "V <seq> <v_mps> <steer_rad> <hazard> <src>").
+ *   seq   = 64-bit decimal, the vehicle's wall clock in 20 ms units.
+ *   nonce = 8 hex characters, drawn AFTER Wi-Fi is up from esp_random() mixed with micros().
+ *   V mac = first 16 bytes (32 hex) of HMAC-SHA256(TETHER_ESP32_KEY, "V\n" + nonce + "\n" + "V <seq> ... <src>").
+ *   S mac = same, over "S\n" + "S <seq_echo> <rssi> <mv> <nonce>" (the vehicle takes the nonce only from a signed S).
  *
  * The car only EXECUTES. Safety rules local to this sketch:
- *   - no valid V packet for FAILSAFE_MS (250 ms): motor off + active brake, steering centred, hazards on.
- *   - a V packet counts only with the CURRENT nonce, a valid MAC and seq > last accepted seq. Everything else is
- *     dropped, so the failsafe keeps running (captured packets are useless after a reboot: new nonce).
- *   - the vehicle's seq must therefore be monotonic across restarts of the vehicle (no sequence reset window).
+ *   - no valid V packet for FAILSAFE_MS (250 ms): motor off + active brake, steering centred, hazards on. Unconditional.
+ *   - a V packet counts only with the CURRENT nonce, a valid MAC, seq > last accepted seq AND fresh: it must keep pace
+ *     with the car's own clock (seq >= last_seq + (now - last_ms)/20 - 15), so a packet held back by a jam and delivered
+ *     later (6.3 / audit M2) is dropped and the failsafe keeps running.
+ *   - the reply address (where S goes) is updated only by packets whose MAC verifies (current nonce, or the bootstrap
+ *     nonce 00000000) and whose seq is new; an unauthenticated sender cannot redirect the status stream.
+ *   - the vehicle's seq must be monotonic across restarts of the vehicle (wall clock: no sequence reset window).
  *   - duty is capped (MAX_DUTY) and slew-limited.
  * Logic is mirrored 1:1 by tools/esp32-sim.js (keep both in sync).
  *
@@ -63,7 +68,9 @@ static bool     apMode = false;
 static float    cmdV = 0, cmdSteer = 0;
 static bool     cmdHazard = false;
 static bool     cmdMrm = false;
-static uint32_t lastSeq = 0;
+static uint64_t lastSeq = 0;        // 64-bit (6.3)
+static uint64_t lastBootSeq = 0;    // newest seq seen on a bootstrap-nonce packet (reply address only)
+static bool     addrOk = false;     // set by parseV(): this packet may update the reply address
 static bool     haveSeq = false;
 static uint32_t lastRxMs = 0;       // millis() of last accepted packet
 static bool     everRx = false;
@@ -83,7 +90,9 @@ static uint32_t maxGapMs = 0, prevRxMs = 0;
 static uint8_t  authKey[32];
 static bool     keyOk = false;
 static char     nonce[9];                // 8 hex chars + NUL, new at every boot
-static uint32_t authRej = 0;
+static uint32_t authRej = 0, staleCount = 0;
+#define BOOT_NONCE "00000000"
+#define FRESH_SLACK_UNITS 15      // 15 x 20 ms = 300 ms behind real time at most
 
 static inline float clampf(float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
 
@@ -136,14 +145,13 @@ static bool loadKey() {
   }
   return true;
 }
-// mac32 = lowercase hex of the first 16 bytes of HMAC-SHA256(key, "V\n" + nonce + "\n" + payload)
-static bool macOf(const char* nonceStr, const char* payload, size_t plen, char* mac32) {
+// mac32 = lowercase hex of the first 16 bytes of HMAC-SHA256(key, dom + "\n" [+ nonce + "\n"] + payload)
+static bool hmac16(char dom, const char* nonceStr, const char* payload, size_t plen, char* mac32) {
   uint8_t msg[160];
   if (plen > 120) return false;
   size_t n = 0;
-  msg[n++] = 'V'; msg[n++] = '\n';
-  memcpy(msg + n, nonceStr, 8); n += 8;
-  msg[n++] = '\n';
+  msg[n++] = (uint8_t)dom; msg[n++] = '\n';
+  if (nonceStr) { memcpy(msg + n, nonceStr, 8); n += 8; msg[n++] = '\n'; }
   memcpy(msg + n, payload, plen); n += plen;
   uint8_t out[32];
   if (mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), authKey, 32, msg, n, out) != 0) return false;
@@ -152,43 +160,60 @@ static bool macOf(const char* nonceStr, const char* payload, size_t plen, char* 
   mac32[32] = 0;
   return true;
 }
-// "<payload> |E <nonce8> <mac32>": returns true and truncates s to the payload if nonce and MAC are valid.
-static bool authenticate(char* s) {
+// "<payload> |E <nonce8> <mac32>": true (and s truncated to the payload) if the nonce is the CURRENT one or the bootstrap
+// nonce 00000000 and the MAC is valid; *boot says which. Bootstrap packets are never executed (see parseV).
+static bool authenticate(char* s, bool* boot) {
   if (!keyOk) return false;
   char* p = NULL;
   for (char* q = strstr(s, " |E "); q; q = strstr(q + 1, " |E ")) p = q;   // the LAST trailer
   if (!p) return false;
   const char* t = p + 4;
-  if (strlen(t) < 8 + 1 + 32) return false;
-  if (memcmp(t, nonce, 8) != 0 || t[8] != ' ') return false;              // current nonce only
+  if (strlen(t) < 8 + 1 + 32 || t[8] != ' ') return false;
+  bool cur = memcmp(t, nonce, 8) == 0;
+  bool bs = memcmp(t, BOOT_NONCE, 8) == 0;
+  if (!cur && !bs) return false;
   char mac[33];
-  if (!macOf(nonce, s, (size_t)(p - s), mac)) return false;
+  if (!hmac16('V', cur ? nonce : BOOT_NONCE, s, (size_t)(p - s), mac)) return false;
   uint8_t diff = 0;                                                         // constant-time compare
   for (int i = 0; i < 32; i++) diff |= (uint8_t)(mac[i] ^ t[9 + i]);
   if (diff != 0) return false;
   *p = 0;
+  *boot = !cur;
   return true;
 }
 
 // ---------------------------------------------------------------- packet parsing
 // "V <seq> <v> <steer> <hazard> <src>" (already authenticated); returns true if well-formed (applied or dropped as stale).
-static bool parseV(char* s) {
+// Sets addrOk when the packet may update the reply address.
+static bool parseV(char* s, bool boot) {
   char* sp = NULL;
   char* t = strtok_r(s, " \t\r\n", &sp);
   if (!t || t[0] != 'V' || t[1]) return false;
   char* f[5];
   for (int i = 0; i < 5; i++) { f[i] = strtok_r(NULL, " \t\r\n", &sp); if (!f[i] && i < 4) return false; }
   char* e;
-  uint32_t seq = strtoul(f[0], &e, 10); if (e == f[0]) return false;
+  if (f[0][0] < '0' || f[0][0] > '9') return false;                 // no sign, no blank: digits only
+  uint64_t seq = strtoull(f[0], &e, 10); if (e == f[0] || *e) return false;
   float v = (float)atof(f[1]), st = (float)atof(f[2]);
   int hz = atoi(f[3]);
   if (!isfinite(v) || !isfinite(st)) return false;
   bool mrm = f[4] && strncmp(f[4], "MRM", 3) == 0;
 
   uint32_t now = millis();
+  if (boot) {   // bootstrap nonce: never executed; it only lets the vehicle learn our nonce from the S reply
+    authRej++;
+    if (seq > lastBootSeq) { lastBootSeq = seq; addrOk = true; }
+    return false;
+  }
   // strict: seq must increase. No reset after a failsafe (an authenticated old packet would be a replay).
   if (haveSeq && seq <= lastSeq) { dropCount++; return true; }  // old / replayed / reordered
-  haveSeq = true; lastSeq = seq;
+  // freshness (6.3): seq must keep pace with OUR clock. A packet held back by a jam fails here.
+  if (haveSeq) {
+    uint64_t need = lastSeq + (uint64_t)((uint32_t)(now - lastRxMs) / 20u);
+    need = need > FRESH_SLACK_UNITS ? need - FRESH_SLACK_UNITS : 0;
+    if (seq < need) { dropCount++; staleCount++; return true; }
+  }
+  haveSeq = true; lastSeq = seq; addrOk = true;
 
   cmdV = clampf(v, 0, V_MAX_CLAMP);
   cmdSteer = clampf(st, -STEER_MAX_RAD, STEER_MAX_RAD);
@@ -248,13 +273,17 @@ static int batteryMv() {
 }
 static void sendStatus(uint32_t nowMs) {
   if (!haveSender) return;
-  char b[64];
-  int n = snprintf(b, sizeof b, "S %lu %d %d %s", (unsigned long)lastSeq, apMode ? 0 : (int)WiFi.RSSI(), batteryMv(), nonce);
+  if (!keyOk) return;                       // cannot sign: send nothing
+  char b[112];
+  int n = snprintf(b, sizeof b, "S %llu %d %d %s", (unsigned long long)lastSeq, apMode ? 0 : (int)WiFi.RSSI(), batteryMv(), nonce);
+  char mac[33];
+  if (!hmac16('S', NULL, b, (size_t)n, mac)) return;
+  n += snprintf(b + n, sizeof b - n, " |E %s", mac);   // signed status (6.3)
   udp.beginPacket(senderIp, senderPort); udp.write((const uint8_t*)b, n); udp.endPacket();
 }
 static void debugLine(uint32_t nowMs) {
   if (nowMs - winStartMs >= 1000) { pktRate = pktWin * 1000.0f / (nowMs - winStartMs); pktWin = 0; winStartMs = nowMs; }
-  Serial.printf("auth_rej=%lu nonce=%s key=%s\n", (unsigned long)authRej, nonce, keyOk ? "ok" : "MISSING");
+  Serial.printf("auth_rej=%lu stale=%lu nonce=%s key=%s\n", (unsigned long)authRej, (unsigned long)staleCount, nonce, keyOk ? "ok" : "MISSING");
   Serial.printf("rx=%lu %.0fHz drop=%lu bad=%lu gapmax=%lums | v=%.1f st=%+.2f | duty=%3.0f%% %s servo=%.0f%s hz=%d | %s | rssi=%d batt=%dmV\n",
     (unsigned long)pktCount, pktRate, (unsigned long)dropCount, (unsigned long)badCount, (unsigned long)maxGapMs,
     cmdV, cmdSteer, duty * 100, brakeOn ? "BRAKE" : "drive", servoDeg,
@@ -279,11 +308,24 @@ static void safeOutputsEarly() {            // first thing in setup: motor brake
 #endif
 }
 
+// 6.3: new at every boot, drawn after Wi-Fi is up, mixing the hardware RNG and the microsecond counter. Never the bootstrap value.
+static void drawNonce() {
+  uint32_t r;
+  do {
+    r = esp_random();
+    uint32_t u = micros();
+    r ^= u * 2654435761u;
+    r ^= (r << 13) | (r >> 19);
+    r ^= esp_random() + u;
+  } while (r == 0);
+  snprintf(nonce, sizeof nonce, "%08lx", (unsigned long)r);
+}
+
 void setup() {
   Serial.begin(SERIAL_BAUD);
   safeOutputsEarly();
   keyOk = loadKey();
-  snprintf(nonce, sizeof nonce, "%08lx", (unsigned long)esp_random());   // new at every boot: old packets die (5.2)
+  strcpy(nonce, BOOT_NONCE);                // placeholder until Wi-Fi is up; UDP is not open yet
   pwmAttach(PIN_MOT_PWM, CH_MOT, MOT_FREQ, MOT_BITS);
   motorWrite(true, 0);
 #ifdef STEER_DC
@@ -297,7 +339,7 @@ void setup() {
   analogSetPinAttenuation(PIN_BATT, ADC_11db);
 #endif
 
-  Serial.printf("\nTETHER ESP32 RC car. UDP %d, failsafe %d ms, MAX_DUTY %.0f%%, nonce %s\n", UDP_PORT, FAILSAFE_MS, MAX_DUTY * 100, nonce);
+  Serial.printf("\nTETHER ESP32 RC car. UDP %d, failsafe %d ms, MAX_DUTY %.0f%%\n", UDP_PORT, FAILSAFE_MS, MAX_DUTY * 100);
   if (!keyOk) Serial.println("!! TETHER_ESP32_KEY in config.h is not 64 hex characters: every V packet is rejected, the car stays in failsafe.");
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
@@ -315,6 +357,8 @@ void setup() {
   } else {
     Serial.println("\nWi-Fi failed; failsafe stays active (brake + hazards). Reboot to retry.");
   }
+  drawNonce();                              // after Wi-Fi is up: esp_random() is then fully seeded, micros() is jittered by the join
+  Serial.printf("nonce %s\n", nonce);
   udp.begin(UDP_PORT);
   lastLoopUs = micros(); winStartMs = millis();
 }
@@ -327,9 +371,11 @@ void loop() {
     int len = udp.read(buf, sizeof(buf) - 1);
     if (len <= 0) continue;
     buf[len] = 0;
-    senderIp = udp.remoteIP(); senderPort = udp.remotePort(); haveSender = true;
-    if (!authenticate(buf)) { authRej++; badCount++; continue; }   // drop: the failsafe keeps running
-    if (!parseV(buf)) badCount++;
+    bool boot = false;
+    if (!authenticate(buf, &boot)) { authRej++; badCount++; continue; }   // drop: the failsafe keeps running; address untouched
+    addrOk = false;
+    if (!parseV(buf, boot)) badCount++;
+    if (addrOk) { senderIp = udp.remoteIP(); senderPort = udp.remotePort(); haveSender = true; }   // 6.3: authentic + new only
   }
   uint32_t nowMs = millis(), nowUs = micros();
   float dt = (nowUs - lastLoopUs) * 1e-6f; lastLoopUs = nowUs;

@@ -10,3 +10,4 @@ station/.token
 *.key
 events.head
 pki/
+demo.srt
