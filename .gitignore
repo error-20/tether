@@ -9,3 +9,4 @@ link.key
 station/.token
 *.key
 events.head
+pki/

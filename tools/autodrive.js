@@ -405,7 +405,7 @@ const JPEG = Buffer.from('/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP////////////////////
 let frameNo = 0;
 function sendFrame() {
   if (!cam || !cam.ws.open) return;
-  const hdr = Buffer.from(JSON.stringify({ frame: ++frameNo, t_cap: Math.round(cam.now()), cam: cam.id, w: 1, h: 1 }));
+  const hdr = Buffer.from(JSON.stringify({ frame: ++frameNo, t_cap: Math.round(cam.now()), tv: echoTv(), cam: cam.id, w: 1, h: 1 }));
   const pre = Buffer.alloc(4); pre.writeUInt32BE(hdr.length);
   cam.ws.sendBinary(Buffer.concat([pre, hdr, JPEG]));
 }
@@ -415,7 +415,7 @@ function onFrame(buf) { // operator side: report glass-to-glass for each receive
   if (hl < 2 || hl > 4096 || 4 + hl > buf.length) return;
   let h; try { h = JSON.parse(buf.toString('utf8', 4, 4 + hl)); } catch (_) { return; }
   const g = Math.max(0, Math.round(op.now() - h.t_cap));
-  op.ws.send({ type: 'g2g', frame: h.frame | 0, g2g: g, cam: h.cam });
+  op.ws.send({ type: 'g2g', frame: h.frame | 0, g2g: g, cam: h.cam, tv: h.tv | 0 });
 }
 
 // ---------------------------------------------------------------- live line

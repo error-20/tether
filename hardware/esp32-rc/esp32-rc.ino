@@ -1,13 +1,18 @@
 /*
  * TETHER ESP32 RC car: executes the "V" stream from the QNX tether-vehicle safety unit.
- * Contract: docs/PROTOCOL.md section 1b.
+ * Contract: docs/PROTOCOL.md sections 1b and 5.2.
  *
- *   QNX -> car   V <seq> <v_mps> <steer_rad> <hazard 0/1> <src>      (UDP, port 4210, ~50 Hz)
- *   car -> QNX   S <seq_echo> <rssi_dbm> <battery_mv>                (UDP to the sender, 10 Hz)
+ *   QNX -> car   V <seq> <v_mps> <steer_rad> <hazard 0/1> <src> |E <nonce> <mac>   (UDP, port 4210, ~50 Hz)
+ *   car -> QNX   S <seq_echo> <rssi_dbm> <battery_mv> <nonce>                      (UDP to the sender, 10 Hz)
+ *
+ *   nonce = 8 hex characters from esp_random() at boot; mac = first 16 bytes (32 hex) of
+ *   HMAC-SHA256(TETHER_ESP32_KEY, "V\n" + nonce + "\n" + "V <seq> <v_mps> <steer_rad> <hazard> <src>").
  *
  * The car only EXECUTES. Safety rules local to this sketch:
  *   - no valid V packet for FAILSAFE_MS (250 ms): motor off + active brake, steering centred, hazards on.
- *   - stale / reordered packets (seq not newer) are dropped.
+ *   - a V packet counts only with the CURRENT nonce, a valid MAC and seq > last accepted seq. Everything else is
+ *     dropped, so the failsafe keeps running (captured packets are useless after a reboot: new nonce).
+ *   - the vehicle's seq must therefore be monotonic across restarts of the vehicle (no sequence reset window).
  *   - duty is capped (MAX_DUTY) and slew-limited.
  * Logic is mirrored 1:1 by tools/esp32-sim.js (keep both in sync).
  *
@@ -16,6 +21,8 @@
  */
 #include <WiFi.h>
 #include <WiFiUdp.h>
+#include <esp_system.h>
+#include "mbedtls/md.h"
 #include <math.h>
 #include <string.h>
 #include <stdlib.h>
@@ -72,6 +79,11 @@ static IPAddress senderIp; static uint16_t senderPort = 0; static bool haveSende
 static uint32_t pktCount = 0, dropCount = 0, badCount = 0, lastStatusMs = 0, lastDbgMs = 0, lastLoopUs = 0;
 static uint32_t pktWin = 0, winStartMs = 0; static float pktRate = 0;
 static uint32_t maxGapMs = 0, prevRxMs = 0;
+// authentication (5.2)
+static uint8_t  authKey[32];
+static bool     keyOk = false;
+static char     nonce[9];                // 8 hex chars + NUL, new at every boot
+static uint32_t authRej = 0;
 
 static inline float clampf(float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
 
@@ -107,8 +119,59 @@ static void steerDcWrite(int dir) {
 #endif
 }
 
+// ---------------------------------------------------------------- authentication (docs/PROTOCOL.md 5.2)
+static int hexNib(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+static bool loadKey() {
+  const char* k = TETHER_ESP32_KEY;
+  if (strlen(k) != 64) return false;
+  for (int i = 0; i < 32; i++) {
+    int h = hexNib(k[2 * i]), l = hexNib(k[2 * i + 1]);
+    if (h < 0 || l < 0) return false;
+    authKey[i] = (uint8_t)(h * 16 + l);
+  }
+  return true;
+}
+// mac32 = lowercase hex of the first 16 bytes of HMAC-SHA256(key, "V\n" + nonce + "\n" + payload)
+static bool macOf(const char* nonceStr, const char* payload, size_t plen, char* mac32) {
+  uint8_t msg[160];
+  if (plen > 120) return false;
+  size_t n = 0;
+  msg[n++] = 'V'; msg[n++] = '\n';
+  memcpy(msg + n, nonceStr, 8); n += 8;
+  msg[n++] = '\n';
+  memcpy(msg + n, payload, plen); n += plen;
+  uint8_t out[32];
+  if (mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), authKey, 32, msg, n, out) != 0) return false;
+  static const char* hx = "0123456789abcdef";
+  for (int i = 0; i < 16; i++) { mac32[2 * i] = hx[out[i] >> 4]; mac32[2 * i + 1] = hx[out[i] & 15]; }
+  mac32[32] = 0;
+  return true;
+}
+// "<payload> |E <nonce8> <mac32>": returns true and truncates s to the payload if nonce and MAC are valid.
+static bool authenticate(char* s) {
+  if (!keyOk) return false;
+  char* p = NULL;
+  for (char* q = strstr(s, " |E "); q; q = strstr(q + 1, " |E ")) p = q;   // the LAST trailer
+  if (!p) return false;
+  const char* t = p + 4;
+  if (strlen(t) < 8 + 1 + 32) return false;
+  if (memcmp(t, nonce, 8) != 0 || t[8] != ' ') return false;              // current nonce only
+  char mac[33];
+  if (!macOf(nonce, s, (size_t)(p - s), mac)) return false;
+  uint8_t diff = 0;                                                         // constant-time compare
+  for (int i = 0; i < 32; i++) diff |= (uint8_t)(mac[i] ^ t[9 + i]);
+  if (diff != 0) return false;
+  *p = 0;
+  return true;
+}
+
 // ---------------------------------------------------------------- packet parsing
-// "V <seq> <v> <steer> <hazard> <src>"; returns true if it was a well-formed V packet and applied.
+// "V <seq> <v> <steer> <hazard> <src>" (already authenticated); returns true if well-formed (applied or dropped as stale).
 static bool parseV(char* s) {
   char* sp = NULL;
   char* t = strtok_r(s, " \t\r\n", &sp);
@@ -123,9 +186,8 @@ static bool parseV(char* s) {
   bool mrm = f[4] && strncmp(f[4], "MRM", 3) == 0;
 
   uint32_t now = millis();
-  // Failsafe was active: the sender may have restarted, so forget the old sequence number.
-  if (failsafe || (everRx && now - lastRxMs > FAILSAFE_MS)) haveSeq = false;
-  if (haveSeq && seq <= lastSeq && (lastSeq - seq) < 1000) { dropCount++; return true; }  // old / reordered
+  // strict: seq must increase. No reset after a failsafe (an authenticated old packet would be a replay).
+  if (haveSeq && seq <= lastSeq) { dropCount++; return true; }  // old / replayed / reordered
   haveSeq = true; lastSeq = seq;
 
   cmdV = clampf(v, 0, V_MAX_CLAMP);
@@ -186,12 +248,13 @@ static int batteryMv() {
 }
 static void sendStatus(uint32_t nowMs) {
   if (!haveSender) return;
-  char b[48];
-  int n = snprintf(b, sizeof b, "S %lu %d %d", (unsigned long)lastSeq, apMode ? 0 : (int)WiFi.RSSI(), batteryMv());
+  char b[64];
+  int n = snprintf(b, sizeof b, "S %lu %d %d %s", (unsigned long)lastSeq, apMode ? 0 : (int)WiFi.RSSI(), batteryMv(), nonce);
   udp.beginPacket(senderIp, senderPort); udp.write((const uint8_t*)b, n); udp.endPacket();
 }
 static void debugLine(uint32_t nowMs) {
   if (nowMs - winStartMs >= 1000) { pktRate = pktWin * 1000.0f / (nowMs - winStartMs); pktWin = 0; winStartMs = nowMs; }
+  Serial.printf("auth_rej=%lu nonce=%s key=%s\n", (unsigned long)authRej, nonce, keyOk ? "ok" : "MISSING");
   Serial.printf("rx=%lu %.0fHz drop=%lu bad=%lu gapmax=%lums | v=%.1f st=%+.2f | duty=%3.0f%% %s servo=%.0f%s hz=%d | %s | rssi=%d batt=%dmV\n",
     (unsigned long)pktCount, pktRate, (unsigned long)dropCount, (unsigned long)badCount, (unsigned long)maxGapMs,
     cmdV, cmdSteer, duty * 100, brakeOn ? "BRAKE" : "drive", servoDeg,
@@ -219,6 +282,8 @@ static void safeOutputsEarly() {            // first thing in setup: motor brake
 void setup() {
   Serial.begin(SERIAL_BAUD);
   safeOutputsEarly();
+  keyOk = loadKey();
+  snprintf(nonce, sizeof nonce, "%08lx", (unsigned long)esp_random());   // new at every boot: old packets die (5.2)
   pwmAttach(PIN_MOT_PWM, CH_MOT, MOT_FREQ, MOT_BITS);
   motorWrite(true, 0);
 #ifdef STEER_DC
@@ -232,7 +297,8 @@ void setup() {
   analogSetPinAttenuation(PIN_BATT, ADC_11db);
 #endif
 
-  Serial.printf("\nTETHER ESP32 RC car. UDP %d, failsafe %d ms, MAX_DUTY %.0f%%\n", UDP_PORT, FAILSAFE_MS, MAX_DUTY * 100);
+  Serial.printf("\nTETHER ESP32 RC car. UDP %d, failsafe %d ms, MAX_DUTY %.0f%%, nonce %s\n", UDP_PORT, FAILSAFE_MS, MAX_DUTY * 100, nonce);
+  if (!keyOk) Serial.println("!! TETHER_ESP32_KEY in config.h is not 64 hex characters: every V packet is rejected, the car stays in failsafe.");
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);                     // modem sleep adds 100+ ms latency spikes; keep radio on
@@ -257,11 +323,12 @@ void loop() {
   // drain every queued packet so we always act on the newest
   int n;
   while ((n = udp.parsePacket()) > 0) {
-    char buf[96];
+    char buf[192];
     int len = udp.read(buf, sizeof(buf) - 1);
     if (len <= 0) continue;
     buf[len] = 0;
     senderIp = udp.remoteIP(); senderPort = udp.remotePort(); haveSender = true;
+    if (!authenticate(buf)) { authRej++; badCount++; continue; }   // drop: the failsafe keeps running
     if (!parseV(buf)) badCount++;
   }
   uint32_t nowMs = millis(), nowUs = micros();

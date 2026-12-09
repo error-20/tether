@@ -101,7 +101,9 @@ function capture() {
       encoding = false;
       if (!b) return;
       if (conn.buffered() > 200 * 1024) { skipped++; return; }
-      const blob = T.buildFrame({ frame: fr, t_cap: tcap, cam: CAM_ID, w: W, h: H }, b);
+      // tv = newest vehicle TEL.tv this page has received (PROTOCOL 5.3): the car times camera -> operator -> car with it
+      const tvc = tel && Number.isFinite(tel.tv) ? Math.round(tel.tv) : 0;
+      const blob = T.buildFrame({ frame: fr, t_cap: tcap, tv: tvc, cam: CAM_ID, w: W, h: H }, b);
       if (conn.sendBin(blob)) { sentBytes += b.size + 80; sentFrames++; }
     }, 'image/jpeg', QUALITY);
   }

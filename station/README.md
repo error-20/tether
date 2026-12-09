@@ -1,22 +1,22 @@
 # TETHER operator station
 
-Node 18+, **no npm dependencies**. Carries video, commands and telemetry between the people (iPad, phone, TV) and the vehicle (QNX, or `tools/mock-vehicle.js`). Wire format: `docs/PROTOCOL.md`.
+Node 18+, **no npm dependencies**. Carries video, commands and telemetry between the people (iPad, phone, TV) and the vehicle (QNX, or `tools/mock-vehicle.js`). Wire format: `docs/PROTOCOL.md` (section 5 for the vehicle link).
 
 ## Run
 
 ```
-sh scripts/gen-link-key.sh              # once: creates <repo>/link.key (the HMAC key shared with the vehicle; gitignored)
-node station/server.js                  # HTTPS :8443, HTTP :8080, UDP link :47000, UDP video :47001
-node tools/mock-vehicle.js              # optional: fake vehicle, no QNX needed (same key)
+sh scripts/gen-pki.sh                   # once: creates <repo>/pki (CA, station and vehicle certificates, esp32.key; gitignored, never overwritten)
+node station/server.js                  # HTTPS :8443, HTTP :8080, TLS 1.3 link :47000, TLS 1.3 video :47001
+node tools/mock-vehicle.js              # optional: fake vehicle (TLS client, same PKI), no QNX needed
 ```
 
-Flags: `--https-port 8443 --http-port 8080 --udp-link 47000 --udp-video 47001 --bind 0.0.0.0 --link-key <file> --token <hex>`.
+Flags: `--https-port 8443 --http-port 8080 --link-port 47000 --video-port 47001 --bind 0.0.0.0 --pki <dir> --token <hex>` (`--udp-link` / `--udp-video` are accepted as old names of `--link-port` / `--video-port`; the vehicle channels are TCP/TLS now).
 
 ## Security (docs/PROTOCOL.md section 4, docs/AUDIT.md)
 
-* **Link authentication.** Every UDP datagram, in both directions and on both channels, carries `|H <seq> <mac>` (HMAC-SHA256 with `link.key`, per-channel monotonic seq). The station drops unsigned, forged or replayed datagrams, counts them (`auth_rej` in the `status` message) and moves its vehicle return address only after a valid MAC. With no usable key the vehicle link stays disabled and the log says so.
+* **Link authentication (protocol v5).** The vehicle channels are TLS 1.3 only, with mutual certificates from the private CA in `--pki` (`ca.crt`, `station.crt`, `station.key`). The station requires a client certificate that chains to the CA and has CN `tether-vehicle`; anything else is refused before a byte is parsed (counted in `auth_rej`). Messages are newline-framed (lines over 64 KiB drop the connection), one connection per channel, and a new authenticated connection replaces the old one. The `status` message carries `tls` (protocol, cipher, peer CN). Without a usable PKI the vehicle link stays disabled and the log says so. `node tools/station-tls-check.js --pki <dir> --rogue-pki <dir2> --link <port>` proves the refusals (no certificate, rogue CA, wrong CN, TLS 1.2).
 * **Browser access.** The station creates a random session token at start-up (or takes `--token`) and writes it to `station/.token` (mode 600, gitignored). Open the URLs it prints: they end in `?k=<token>`. The pages remember the token and keep it in links between pages; the `hello` message must carry it, otherwise the socket is closed with code 4401. `/api/events` and `/api/report` need the token as well (`?k=`). A WebSocket whose `Origin` is not the page's own host is refused, and a connected id cannot be reused by another client (`id in use`).
-* **Latency.** The operator page echoes the newest TEL `tv` in every command so the car can time the whole loop itself; the station accepts `g2g` only from the operator in control. `tools/autodrive.js` and `tools/impairment-matrix.js` read the token from `station/.token` (or `--token`).
+* **Latency.** The camera page puts the newest TEL `tv` in every frame header and the operator page returns it with each displayed frame (`g2g` message field `tv`); the station forwards `G2G <frame> <g2g> <cam> <tv_cap>`, so the car also times the video loop itself (PROTOCOL 5.3). The operator page echoes the newest TEL `tv` in every command so the car can time the whole loop itself; the station accepts `g2g` only from the operator in control. `tools/autodrive.js` and `tools/impairment-matrix.js` read the token from `station/.token` (or `--token`).
 * **Regulatory view.** The operator and mission pages show `v_adapt` (StVFernLV Annex 1 section 2.6.3) next to `v_max`, the latency sum, and the section 2.6.5 alert when it exceeds 200 ms.
 If `8080` is taken (WSL's `wslrelay` often owns `127.0.0.1:8080`), pass `--http-port 8090`.
 
@@ -53,7 +53,7 @@ Delay, jitter and loss are **really applied** by the station to camera frames go
 
 ## Files
 
-`server.js` (HTTP/S + RFC 6455 WebSocket + UDP bridge), `public/common.js` (WS, clock sync, synthetic view, map renderer), `public/{operator,camera,mission,index}.html`, `../tools/mock-vehicle.js`.
+`server.js` (HTTP/S + RFC 6455 WebSocket + TLS 1.3 vehicle bridge), `public/common.js` (WS, clock sync, synthetic view, map renderer), `public/{operator,camera,mission,index}.html`, `../tools/mock-vehicle.js`.
 
 ## Anticipation, connectivity map and trip report (v2)
 

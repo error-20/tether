@@ -11,6 +11,7 @@
 #include "tether.h"
 #include "tipc.h"
 #include "udp.h"
+#include "tlschan.h"
 #include "latclient.h"
 #include <errno.h>
 #include <poll.h>
@@ -24,6 +25,7 @@
 #include <ctype.h>
 
 static int g_env = -1, g_rec = -1, g_lat = -1;
+static tls_chan_t *g_tc;              /* TLS 1.3 mutual-cert channel to the station */
 static double g_rtt = -1;
 static uint64_t g_rtt_at;            /* ms (monotonic) of the last PONG */
 static unsigned g_bad_input;         /* authenticated but invalid fields */
@@ -89,13 +91,13 @@ static void send_cov(int fd)
         for (int ix = 0; ix < TETHER_COV_W; ix++)
             o += snprintf(buf + o, sizeof(buf) - (size_t)o, "%s%u", (ix || iy) ? "," : "", m.ms[iy][ix]);
     o += snprintf(buf + o, sizeof(buf) - (size_t)o, "]}");
-    if (o > 0 && o < (int)sizeof(buf) - 64) auth_sendf(fd, "%s", buf);
+    if (o > 0 && o < (int)sizeof(buf) - 64) tls_chan_sendf(g_tc, "%s", buf);
 }
 
 static void send_map(int fd)
 {
     char buf[UDP_MAX - 8];
-    if (tether_world_to_json(&W, buf, sizeof(buf)) > 0) auth_sendf(fd, "MAP %s", buf);
+    if (tether_world_to_json(&W, buf, sizeof(buf)) > 0) tls_chan_sendf(g_tc, "MAP %s", buf);
 }
 
 static void json_escape(const char *in, char *out, size_t len);
@@ -109,7 +111,7 @@ static void send_tel(int fd, const tether_status_t *s)
     double cmd_age = s->cmd_age_ms > 99999 ? 99999 : s->cmd_age_ms;
     double d_fence = s->env.d_fence > 9999 ? 9999 : s->env.d_fence;
     double d_obs = s->env.d_obs > 9999 ? 9999 : s->env.d_obs;
-    auth_sendf(fd,
+    tls_chan_sendf(g_tc,
         "TEL {\"t\":%llu,\"x\":%.2f,\"y\":%.2f,\"hdg\":%.4f,\"v\":%.3f,\"a\":%.2f,\"steer\":%.3f,"
         "\"v_max\":%.3f,\"v_cap\":%.3f,\"mode\":\"%s\",\"src\":\"%s\",\"hazard\":%s,"
         "\"lat\":{\"g2g\":%.0f,\"up\":%.0f,\"total\":%.0f,\"p95\":%.0f,\"age\":%.0f,\"stale\":%s,"
@@ -118,7 +120,7 @@ static void send_tel(int fd, const tether_status_t *s)
         "\"d_free\":%.1f,\"d_cam\":%.1f,\"d_obs\":%.1f,\"d_fence\":%.1f,"
         "\"clamp\":%s,\"in_fence\":%s,\"op\":\"%s\",\"cmd_age\":%.0f,\"armed\":%s,"
         "\"mrm_reason\":\"%s\",\"seq\":%u,\"odo\":%.1f,\"a_brake\":%.2f,\"collisions\":%u,"
-        "\"tv\":%llu,\"lat_sum\":%.0f,\"lat_alert\":%s,\"v_adapt\":%.3f,\"auth_rej\":%u,\"bad_in\":%u}",
+        "\"tv\":%llu,\"lat_sum\":%.0f,\"lat_alert\":%s,\"v_adapt\":%.3f,\"tls_rej\":%u,\"tls\":\"%s\",\"bad_in\":%u}",
         (unsigned long long)s->t_ms, FIN(s->veh.x), FIN(s->veh.y), FIN(s->veh.hdg), FIN(s->veh.v), FIN(s->veh.a),
         FIN(s->veh.steer), FIN(s->env.v_max), FIN(s->env.v_cap), tether_mode_name((tether_mode_t)s->mode),
         tether_src_name((tether_src_t)s->veh.src), s->veh.hazard ? "true" : "false",
@@ -133,7 +135,7 @@ static void send_tel(int fd, const tether_status_t *s)
         s->armed ? "true" : "false", tether_mrm_reason_name((tether_mrm_reason_t)s->mrm_reason),
         s->tick, FIN(s->veh.odo), P.a_brake, s->collisions,
         (unsigned long long)(tether_now_ns() / 1000000ull), FIN(s->lat_sum_ms), s->lat_sum_ms > 200.0 ? "true" : "false",
-        FIN(s->v_adapt), auth_rejects(), g_bad_input);
+        FIN(s->v_adapt), tls_chan_failures(g_tc), tls_chan_info(g_tc), g_bad_input);
 }
 
 static void json_escape(const char *in, char *out, size_t len)
@@ -166,7 +168,7 @@ static void poll_events(int fd, uint32_t *since)
         for (uint32_t i = 0; i < r.n; i++) {
             char de[340];
             json_escape(r.ev[i].detail, de, sizeof(de));
-            auth_sendf(fd, "EVT {\"seq\":%u,\"t\":%llu,\"type\":\"%s\",\"detail\":\"%s\",\"hash\":\"%s\"}",
+            tls_chan_sendf(g_tc, "EVT {\"seq\":%u,\"t\":%llu,\"type\":\"%s\",\"detail\":\"%s\",\"hash\":\"%s\"}",
                       r.ev[i].seq, (unsigned long long)r.ev[i].t_ms, r.ev[i].type, de, r.ev[i].hash);
             *since = r.ev[i].seq;
         }
@@ -247,9 +249,13 @@ int main(int argc, char **argv)
 {
     const char *host = "10.0.2.2";
     int port = 47000, uid = 0, opt;
-    const char *keypath = "/data/tether/link.key";
-    while ((opt = getopt(argc, argv, "s:p:U:k:")) != -1) {
-        if (opt == 'k') keypath = optarg;
+    const char *ca = "/data/tether/keys/ca.crt", *cert = "/data/tether/keys/vehicle.crt";
+    const char *key = "/data/tether/keys/vehicle.key", *sname = "tether-station";
+    while ((opt = getopt(argc, argv, "s:p:U:A:C:K:N:")) != -1) {
+        if (opt == 'A') ca = optarg;
+        if (opt == 'C') cert = optarg;
+        if (opt == 'K') key = optarg;
+        if (opt == 'N') sname = optarg;
         if (opt == 's') host = udp_station_arg(optarg);
         if (opt == 'p') port = atoi(optarg);
         if (opt == 'U') uid = atoi(optarg);
@@ -260,40 +266,37 @@ int main(int argc, char **argv)
     tether_profile_default(&P);
     rt_sporadic(32, 9, 3000, 10000, 8);
     rt_runmask(0x1);
-    if (auth_init(keypath, "V>S:link", "S>V:link") != 0) {
-        /* Fail closed: without the link key no command is ever accepted. */
-        tlog("FATAL: cannot read link key %s; refusing to run an unauthenticated link", keypath);
+    /* Fail closed: without certificates there is no link at all. */
+    g_tc = tls_chan_new(host, port, ca, cert, key, sname);
+    if (!g_tc) {
+        tlog("FATAL: cannot load the TLS identity (%s, %s, %s); refusing to run an unauthenticated link", ca, cert, key);
         sleep(5);
         return 1;
     }
-    int fd = -1;
-    while ((fd = udp_client(host, port)) < 0) sleep(1);
+    int fd = 0;   /* unused: kept for the helpers' signatures */
     if (rt_drop_privileges(uid) != 0) tlog("drop privileges to %d failed", uid);
     char d[96]; rt_describe(d, sizeof(d));
-    tlog("station %s:%d (%s, uid %d)", host, port, d, (int)getuid());
+    tlog("station %s:%d over TLS 1.3, mutual certificates, expecting %s (%s, uid %d)", host, port, sname, d, (int)getuid());
 
     uint64_t t_tel = 0, t_ping = 0, t_hello = 0, t_map = 0, t_evt = 0, t_cov = 0;
     uint32_t ping_seq = 0, evt_since = 0;
     char buf[UDP_MAX + 1];
     for (;;) {
-        struct pollfd pf = { fd, POLLIN, 0 };
-        poll(&pf, 1, 10);
-        for (int k = 0; k < 64; k++) {
-            ssize_t n = recv(fd, buf, UDP_MAX, 0);
-            if (n <= 0) break;
-            if (auth_verify(buf, (int)n) < 0) continue;   /* not authentic: never parsed */
-            handle(fd, buf);
-        }
+        bool was_up = tls_chan_connected(g_tc);
+        tls_chan_service(g_tc, 10);
+        if (!was_up && tls_chan_connected(g_tc)) { t_hello = 0; }   /* new session: HELLO + MAP at once */
+        for (int k = 0; k < 256 && tls_chan_readline(g_tc, buf, sizeof(buf)) > 0; k++)
+            if (buf[0]) handle(fd, buf);
         uint64_t now = tether_now_ns() / 1000000ull;
         if (g_rtt >= 0 && now - g_rtt_at > 2000) g_rtt = -1;   /* stale round trip */
         if (now - t_hello >= 1000) {
             bool first = t_hello == 0;
             t_hello = now;
-            auth_sendf(fd, "HELLO link 1");
+            tls_chan_sendf(g_tc, "HELLO link 1");
             if (first) { send_map(fd); t_map = now; }
         }
         if (now - t_map >= 5000) { t_map = now; send_map(fd); }
-        if (now - t_ping >= 100) { t_ping = now; auth_sendf(fd, "PING %u %llu", ++ping_seq, (unsigned long long)now); }
+        if (now - t_ping >= 100) { t_ping = now; tls_chan_sendf(g_tc, "PING %u %llu", ++ping_seq, (unsigned long long)now); }
         if (now - t_tel >= 50) {
             t_tel = now;
             tmsg_hdr_t q = { TMSG_GET_STATUS, 0 };

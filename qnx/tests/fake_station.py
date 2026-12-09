@@ -1,20 +1,30 @@
 #!/usr/bin/env python3
 """
 Scripted operator station for integration tests (no browsers needed).
-Speaks docs/PROTOCOL.md over UDP to tether-link (47000) and tether-video (47001)
-and asserts that the vehicle side reacts correctly.
+Plays the station side of docs/PROTOCOL.md section 5: TLS 1.3 servers on the link and video ports (mutual
+certificates), newline-framed messages, to which tether-link and tether-video connect as clients. It asserts that the
+vehicle side reacts correctly.
 
-  python3 fake_station.py --link-key <file> [--scenario all|drive|latency|linkloss|video|adversarial]
+  python3 fake_station.py --pki <dir> [--scenario all|drive|latency|linkloss|video|adversarial]
+  python3 fake_station.py --pki <dir> --rogue-pki <dir2> [--rogue-cert-name vehicle]    (see below)
 
-Protocol v4 (docs/PROTOCOL.md section 4): every datagram carries "|H <seq> <mac>" with
-mac = hex(HMAC-SHA256(key, chan + "\n" + seq + "\n" + payload))[:32]; CMD carries the echo (7th field, the
-newest TEL tv). The "adversarial" scenario plays an attacker / compromised station and asserts the vehicle
-stays safe. Interop vector (same in station/server.js): key = bytes 0..31, chan "S>V:link", seq 1234567890123,
-payload "CMD 7 0.500 0.000 0.100 20 test1 4242" -> mac 1829cd68e697d85ba4c3a423593dde5e
+<dir> holds ca.crt, station.crt, station.key (scripts/gen-pki.sh). The server requires a client certificate that chains
+to ca.crt (CN tether-vehicle), TLS 1.3 only.
+
+Rogue-station mode (--rogue-pki): the roles are reversed in this topology (the vehicle is the TLS client), so the
+attack to test is a station the vehicle must NOT trust. The server presents <dir2>/station.crt (a certificate from a
+different CA, CN tether-station), or with --rogue-cert-name vehicle the real CA's vehicle.crt (right CA, wrong name).
+Client certificates are not required in this mode, so a vehicle that wrongly accepted the station would complete the
+handshake and start sending HELLO/TEL. PASS = no handshake completes and no data arrives within --rogue-seconds.
+
+The "adversarial" scenario plays a compromised but authenticated station (docs/AUDIT.md) and asserts the vehicle stays
+safe. Replay of old datagrams (v4 case (c)) is covered by TLS 1.3 itself: records are sequence-numbered and
+authenticated per connection, and every reconnect negotiates fresh keys; a replayed record kills the connection. The
+wire-tamper cases of v4 (a) are likewise impossible above TLS and are no longer tested here.
 
 SPDX-License-Identifier: Apache-2.0
 """
-import argparse, hashlib, hmac, json, math, socket, sys, time, select
+import argparse, json, math, os, socket, ssl, sys, time, select
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--bind", default="0.0.0.0")
@@ -24,99 +34,172 @@ ap.add_argument("--kill-env-cmd", default="", help="shell command that kills tet
 ap.add_argument("--link-port", type=int, default=47000)
 ap.add_argument("--video-port", type=int, default=47001)
 ap.add_argument("--slm", action="store_true", help="target restarts killed processes (QNX SLM)")
-ap.add_argument("--link-key", default="", help="file with the 64-hex-char pre-shared link key (docs/PROTOCOL.md 4.1)")
+ap.add_argument("--pki", default="", help="directory with ca.crt station.crt station.key (docs/PROTOCOL.md 5.1)")
+ap.add_argument("--rogue-pki", default="", help="serve a certificate from this (foreign) PKI and assert the vehicle refuses it")
+ap.add_argument("--rogue-cert-name", default="", help="with --rogue-pki: 'vehicle' = present the real <pki>/vehicle.crt (wrong name)")
+ap.add_argument("--rogue-seconds", type=float, default=8.0)
 args = ap.parse_args()
 
-if not args.link_key:
-    print("fake_station: --link-key <file> is required (scripts/gen-link-key.sh)", file=sys.stderr); sys.exit(2)
-KEY = bytes.fromhex(open(args.link_key).read().split()[0])
+if not args.pki:
+    print("fake_station: --pki <dir> is required (scripts/gen-pki.sh)", file=sys.stderr); sys.exit(2)
+P = lambda n: os.path.join(args.pki, n)
 
-def mac_of(chan, seq, payload):
-    return hmac.new(KEY, f"{chan}\n{seq}\n".encode() + payload, hashlib.sha256).hexdigest()[:32]
+def make_ctx():
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+    if args.rogue_pki:
+        if args.rogue_cert_name == "vehicle":
+            ctx.load_cert_chain(P("vehicle.crt"), P("vehicle.key"))
+        else:
+            ctx.load_cert_chain(os.path.join(args.rogue_pki, "station.crt"), os.path.join(args.rogue_pki, "station.key"))
+        ctx.verify_mode = ssl.CERT_NONE          # accept any client: only the vehicle's refusal of US is under test
+    else:
+        ctx.load_cert_chain(P("station.crt"), P("station.key"))
+        ctx.load_verify_locations(P("ca.crt"))
+        ctx.verify_mode = ssl.CERT_REQUIRED
+    return ctx
+CTX = make_ctx()
 
-tx_seq = {"S>V:link": int(time.time() * 1000) * 1000, "S>V:video": int(time.time() * 1000) * 1000}
-rx_seq = {"V>S:link": 0, "V>S:video": 0}
-bad_rx = 0      # datagrams from the vehicle that failed authentication (must stay 0)
-stale_rx = 0    # authentic but not newer than the last accepted seq (UDP reordering: informational)
-bad_json = 0    # TEL / EVT payloads that were not valid JSON (must stay 0)
+def listener(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((args.bind, port)); s.listen(4); s.setblocking(False)
+    return s
+lsock, vsock = listener(args.link_port), listener(args.video_port)
 
-def sign(chan, payload):
-    """payload: str or bytes -> datagram bytes with the |H trailer."""
-    p = payload.encode() if isinstance(payload, str) else payload
-    tx_seq[chan] += 1
-    return p + f" |H {tx_seq[chan]} {mac_of(chan, tx_seq[chan], p)}".encode()
+class Conn:
+    def __init__(self, sock, chan): self.s, self.chan, self.buf = sock, chan, b""
+    def send_line(self, text):
+        data = (text + "\n").encode()
+        t_end = time.time() + 1.0
+        while data and time.time() < t_end:
+            try:
+                n = self.s.send(data); data = data[n:]
+            except ssl.SSLWantWriteError: select.select([], [self.s], [], 0.1)
+            except ssl.SSLWantReadError: select.select([self.s], [], [], 0.05)
+            except (BlockingIOError, InterruptedError): select.select([], [self.s], [], 0.1)
+            except OSError: return False
+        return not data
+    def close(self):
+        try: self.s.close()
+        except OSError: pass
 
-def verify(chan, data):
-    global bad_rx, stale_rx
-    i = data.rfind(b" |H ")
-    if i < 0: bad_rx += 1; return None
-    parts = data[i + 4:].split()
-    if len(parts) != 2 or not parts[0].isdigit(): bad_rx += 1; return None
-    payload = data[:i]
-    if not hmac.compare_digest(mac_of(chan, int(parts[0]), payload), parts[1].decode(errors="replace")): bad_rx += 1; return None
-    if int(parts[0]) <= rx_seq[chan]: stale_rx += 1; return None
-    rx_seq[chan] = int(parts[0])
-    return payload.decode(errors="replace")
-
-link = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); link.bind((args.bind, args.link_port)); link.setblocking(False)
-video = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); video.bind((args.bind, args.video_port)); video.setblocking(False)
-link_addr = video_addr = None
+link_conn = video_conn = None
+hs_ok = 0            # completed TLS handshakes
+hs_fail = []         # reasons for refused handshakes
+rx_bytes = 0
 tel = {}; events = []; seen_seq = {}; t0 = time.time()
 state = dict(throttle=0.0, brake=0.0, steer=0.0, g2g=120.0, send_cmd=True, send_video=True, op_delay=20.0)
-seq = 0; frame = 0; failures = 0
+seq = 0; frame = 0; failures = 0; bad_json = 0
 
 def log(*a): print(f"[{time.time()-t0:6.2f}] ", *a, flush=True)
 
-def lsend(payload, addr=None):
-    link.sendto(sign("S>V:link", payload), addr or link_addr)
+def accept(ls, chan):
+    """Accept one TCP connection and run the TLS 1.3 handshake (mutual certificates unless in rogue mode)."""
+    global link_conn, video_conn, hs_ok
+    try: raw, addr = ls.accept()
+    except (BlockingIOError, InterruptedError): return
+    raw.settimeout(3.0)
+    try:
+        s = CTX.wrap_socket(raw, server_side=True, do_handshake_on_connect=False)
+        s.do_handshake()
+        if s.version() != "TLSv1.3": raise ssl.SSLError("negotiated " + str(s.version()))
+        if not args.rogue_pki:
+            subj = dict(x[0] for x in (s.getpeercert() or {}).get("subject", ()))
+            if subj.get("commonName") != "tether-vehicle": raise ssl.SSLError("peer CN " + repr(subj.get("commonName")))
+    except (ssl.SSLError, OSError) as e:
+        hs_fail.append(str(e)); log(chan, "handshake refused:", str(e)[:100]); raw.close(); return
+    hs_ok += 1
+    s.setblocking(False)
+    c = Conn(s, chan)
+    if chan == "link":
+        if link_conn: link_conn.close()
+        link_conn = c
+    else:
+        if video_conn: video_conn.close()
+        video_conn = c
+    log(chan, "vehicle connected", s.version(), s.cipher()[0])
+
+def lsend(payload):
+    if link_conn: link_conn.send_line(payload)
 
 def vsend(payload):
-    video.sendto(sign("S>V:video", payload), video_addr)
+    if video_conn: video_conn.send_line(payload)
 
 def echo_tv():
     return int(tel.get("tv", 0)) if isinstance(tel.get("tv", 0), (int, float)) and math.isfinite(tel.get("tv", 0)) else 0
 
+def handle_link(msg):
+    global tel, bad_json
+    if msg.startswith("PING "):
+        lsend("PONG " + msg[5:])
+    elif msg.startswith("TEL "):
+        try: tel = json.loads(msg[4:])
+        except ValueError: bad_json += 1; log("INVALID JSON in TEL:", msg[:200])
+    elif msg.startswith("EVT "):
+        try: e = json.loads(msg[4:])
+        except ValueError: bad_json += 1; log("INVALID JSON in EVT:", msg[:200]); return
+        if e["seq"] in seen_seq and seen_seq[e["seq"]] == e["hash"]: return
+        seen_seq[e["seq"]] = e["hash"]; events.append(e); log("EVT", e["type"], "-", e["detail"])
+
+def read_conn(c):
+    """Drain a connection; returns False when it closed."""
+    global rx_bytes
+    while True:
+        try: data = c.s.recv(65536)
+        except (ssl.SSLWantReadError, BlockingIOError, InterruptedError): return True
+        except (ssl.SSLError, OSError): return False
+        if not data: return False
+        rx_bytes += len(data)
+        c.buf += data
+        if len(c.buf) > 1 << 20: return False
+        while b"\n" in c.buf:
+            line, c.buf = c.buf.split(b"\n", 1)
+            if c.chan == "link": handle_link(line.decode(errors="replace").strip())
+
 def pump(duration, hook=None):
-    global link_addr, video_addr, seq, frame, tel, bad_json
+    global link_conn, video_conn, seq, frame
     end = time.time() + duration; next_cmd = next_vid = 0
     while time.time() < end:
-        r, _, _ = select.select([link, video], [], [], 0.005)
+        socks = [lsock, vsock] + [c.s for c in (link_conn, video_conn) if c]
+        r, _, _ = select.select(socks, [], [], 0.005)
         for s in r:
-            while True:
-                try: data, addr = s.recvfrom(8192)
-                except BlockingIOError: break
-                if s is link:
-                    msg = verify("V>S:link", data)
-                    if msg is None: continue          # unauthenticated / replayed: not parsed
-                    link_addr = addr
-                    if msg.startswith("PING "):
-                        lsend("PONG " + msg[5:], addr)
-                    elif msg.startswith("TEL "):
-                        try: tel = json.loads(msg[4:])
-                        except ValueError: bad_json += 1; log("INVALID JSON in TEL:", msg[:200])
-                    elif msg.startswith("EVT "):
-                        try: e = json.loads(msg[4:])
-                        except ValueError: bad_json += 1; log("INVALID JSON in EVT:", msg[:200]); continue
-                        if e["seq"] in seen_seq and seen_seq[e["seq"]] == e["hash"]: continue
-                        seen_seq[e["seq"]] = e["hash"]; events.append(e); log("EVT", e["type"], "-", e["detail"])
-                else:
-                    if verify("V>S:video", data) is None: continue
-                    video_addr = addr
+            if s is lsock: accept(lsock, "link")
+            elif s is vsock: accept(vsock, "video")
+        for c in (link_conn, video_conn):
+            if c and not read_conn(c):
+                log(c.chan, "connection closed")
+                c.close()
+                if c is link_conn: link_conn = None
+                else: video_conn = None
         now = time.time()
-        if link_addr and state["send_cmd"] and now >= next_cmd:
+        if link_conn and state["send_cmd"] and now >= next_cmd:
             next_cmd = now + 0.02; seq += 1
             if state.get("primary", True):
                 lsend(f"CMD {seq} {state['throttle']:.3f} {state['brake']:.3f} {state['steer']:.3f} {state['op_delay']:.1f} test1 {echo_tv()}")
             st2 = state.get("second")
             if st2:
                 lsend(f"CMD {seq} {st2['throttle']:.3f} {st2['brake']:.3f} 0.000 {state['op_delay']:.1f} test2 {echo_tv()}")
-        if video_addr and state["send_video"] and now >= next_vid:
+        if video_conn and state["send_video"] and now >= next_vid:
             next_vid = now + 0.05; frame += 1
             g = state['g2g']
             z = state.get('zone')
             if z and z[0] <= tel.get("x", -1e9) <= z[1] and abs(tel.get("y", 0) - z[2]) < 6: g = z[3]
-            vsend(f"G2G {frame} {g:.1f} cam1")
+            # 5.3: the 4th field is the car's tv echoed through camera and operator (here: the newest TEL.tv we saw)
+            vsend(f"G2G {frame} {g:.1f} cam1 {echo_tv()}")
         if hook: hook(now)
+
+# ---- rogue-station mode: the vehicle must refuse a station it does not trust ---------------------------------
+if args.rogue_pki:
+    what = "real-CA vehicle.crt presented as station certificate (wrong name)" if args.rogue_cert_name == "vehicle" else "certificate from a rogue CA"
+    log("rogue station:", what, "- listening, the vehicle must not connect")
+    pump(args.rogue_seconds)
+    ok = hs_ok == 0 and rx_bytes == 0 and not tel
+    log(("PASS" if ok else "FAIL") + f" vehicle refused the rogue station ({what}); handshakes completed {hs_ok}, bytes received {rx_bytes}, refused attempts {len(hs_fail)}")
+    if hs_fail: log("vehicle-side aborts seen by the server:", hs_fail[0][:100])
+    if not hs_fail and hs_ok == 0: log("NOTE: the vehicle never even attempted a connection (is it running with -s/-p pointing here?)")
+    sys.exit(0 if ok else 1)
 
 def check(cond, what):
     global failures
@@ -134,9 +217,9 @@ def arm():
 
 log("waiting for tether-link and tether-video ...")
 pump(3.0)
-check(link_addr is not None, "tether-link connected")
-check(video_addr is not None, "tether-video connected")
-if not link_addr: sys.exit(1)
+check(link_conn is not None, "tether-link connected (TLS 1.3, mutual certificates)")
+check(video_conn is not None, "tether-video connected (TLS 1.3, mutual certificates)")
+if not link_conn: sys.exit(1)
 pump(1.5)
 check(tel.get("lat", {}).get("stale") is False, "latency observer has fresh samples")
 
@@ -255,33 +338,18 @@ if args.scenario in ("all", "handover"):
 # ---- adversarial: attacker on the wire, and a compromised station (docs/AUDIT.md) ------------------------
 if args.scenario in ("all", "adversarial"):
     import re
-    def mk(chan_payload, tamper=False):
-        d = sign("S>V:link", chan_payload)
-        if tamper: d = d[:-1] + (b"0" if d[-1:] != b"0" else b"1")     # flip the last MAC digit
-        return d
-    def auth_rej(): return tel.get("auth_rej", tel.get("lat", {}).get("auth_rej"))
     def finite(x): return isinstance(x, (int, float)) and math.isfinite(x)
     def stays_put(what, vlim=0.5):
         check(tel.get("v", 99) < vlim and finite(tel.get("v_max")) and finite(tel.get("v")),
               f"{what}: car did not accelerate (v={tel.get('v')}), v_max finite ({tel.get('v_max')})")
 
-    # (a) unsigned NaN stream and bad-MAC datagrams are ignored (legitimate station keeps commanding throttle 0)
+    # (a) wire attacks (unsigned / bad-MAC / replayed datagrams in v4) cannot exist above TLS 1.3: forged or replayed
+    #     records kill the connection and a new connection needs a certificate from our CA. The v5 equivalent is the
+    #     rogue-station step of integration_host.sh (--rogue-pki), run separately.
     check(fresh_start(), "fresh start (adversarial scenario)")
     state.update(throttle=0.0, g2g=120.0); pump(1.0)
-    rej0 = auth_rej()
-    def hook_a(now):
-        global seq
-        seq += 1
-        link.sendto(f"CMD {seq} 1.000 0.000 0.000 nan test1 {echo_tv()}".encode(), link_addr)            # no trailer at all
-        link.sendto(f"CMD {seq} 1.000 0.000 0.000 20 test1 {echo_tv()}".encode(), link_addr)              # unsigned, finite
-        link.sendto(mk(f"CMD {seq} 1.000 0.000 0.000 20 test1 {echo_tv()}", tamper=True), link_addr)     # wrong MAC
-    pump(2.0, hook_a)
-    stays_put("(a) unsigned and bad-MAC command stream")
-    check(tel.get("mode") in ("NORMAL", "LIMITED"), "(a) still armed and under control of the real station")
-    if rej0 is not None: check(auth_rej() > rej0, f"(a) rejected datagrams are counted (auth_rej {rej0} -> {auth_rej()})")
-    else: log("INFO auth_rej not in TEL; counter check skipped")
 
-    # (b) a correctly SIGNED stream with non-finite fields (compromised station) must not move the car
+    # (b) an AUTHENTICATED but compromised station sends non-finite / negative fields: must not move the car
     vmax_b = tel.get("v_max")
     def hook_b(now):
         global seq
@@ -292,18 +360,13 @@ if args.scenario in ("all", "adversarial"):
         seq += 1
         lsend(f"CMD {seq} 1.000 0.000 0.000 -1000000000 test1 {echo_tv()}")   # negative uplink delay (cancels the RTT floor)
     pump(3.0, hook_b)
-    stays_put("(b) signed non-finite / negative-delay CMD stream")
+    stays_put("(b) authenticated non-finite / negative-delay CMD stream")
     check(finite(tel.get("v_max")) and tel["v_max"] <= (vmax_b or 99) + 0.5, f"(b) v_max did not rise ({vmax_b} -> {tel.get('v_max')})")
     check(finite(tel.get("lat", {}).get("total")), "(b) latency total stays finite")
 
-    # (c) replay: a captured, correctly signed datagram (lower seq than what the vehicle already accepted) is ignored
-    old = mk(f"CMD {seq + 50} 1.000 0.000 0.000 20 test1 {echo_tv()}")        # "captured" earlier, never delivered
-    pump(0.5)                                                                  # newer genuine datagrams are accepted meanwhile
-    def hook_c(now): link.sendto(old, link_addr)
-    pump(1.5, hook_c)
-    stays_put("(c) replayed old signed datagram")
+    # (c) replay of old datagrams: covered by TLS 1.3 (per-connection record sequence numbers, fresh keys on reconnect).
 
-    # (d) INJECT may only tighten: signed cam_range 200 / lat_mrm 5000 must not loosen anything
+    # (d) INJECT may only tighten: cam_range 200 / lat_mrm 5000 must not loosen anything
     vmax_d = tel.get("v_max"); n = len(events)
     lsend("INJECT cam_range 200"); pump(1.0)
     check(finite(tel.get("d_cam")) and tel.get("d_cam", 999) <= 40.01, f"(d) INJECT cam_range 200 rejected (d_cam={tel.get('d_cam')})")
@@ -380,7 +443,7 @@ if args.scenario in ("all", "envelope") and args.kill_env_cmd:
         state.update(throttle=0.0); pump(1.0)
         check(arm(), "operator re-armed on the restarted envelope")
 
-check(bad_rx == 0, f"every datagram from the vehicle carried a valid MAC ({stale_rx} stale-seq drops from UDP reordering)")
+check(hs_ok >= 1 and not hs_fail, f"every TLS handshake completed with mutual certificates ({hs_ok} ok, {len(hs_fail)} refused)")
 check(bad_json == 0, "every TEL and EVT payload was valid JSON")
 check(not any(e["type"] in ("COLLISION", "GEOFENCE_BREACH") for e in events),
       "no collision and no geofence breach in the whole run (vehicle-side contact monitor)")

@@ -8,7 +8,7 @@ operator -> station -> QNX tether-vehicle --V packets (UDP 4210, 50 Hz)--> ESP32
 phone on the car --camera frames--> station --> operator <----------------+
 ```
 
-**Status: NOT TESTED ON HARDWARE.** Everything here was written without a board. What *was* verified: `tools/esp32-sim.js --selftest` (a 1:1 JS port of the firmware logic, 18 checks incl. the 250 ms failsafe) and the `road.html` page. The `.ino` was only reviewed by hand, not compiled. Expect to fix a typo or a pin on first compile; the bring-up checklist below is designed to find such problems safely.
+**Status: NOT TESTED ON HARDWARE.** Everything here was written without a board. What *was* verified: `tools/esp32-sim.js --selftest` (a 1:1 JS port of the firmware logic, 27 checks incl. the 250 ms failsafe and the HMAC/nonce/replay rejection) and the `road.html` page. The `.ino` was only reviewed by hand, not compiled. Expect to fix a typo or a pin on first compile; the bring-up checklist below is designed to find such problems safely.
 
 Files: `esp32-rc/esp32-rc.ino` (sketch), `esp32-rc/config.h` (all settings), `../tools/esp32-sim.js` (twin), `../station/public/road.html` (TV road view).
 
@@ -106,9 +106,21 @@ GPIO12/GPIO0/GPIO2 are boot-strapping pins: keep the driver inputs off them (the
 
 Give the car a fixed IP (DHCP reservation on the router) so you do not edit the QNX config each time.
 
+## 5b. Key provisioning (protocol v5, docs/PROTOCOL.md 5.2)
+
+The car accepts `V` packets only if they carry a valid HMAC for the car's current boot nonce, so nobody on the Wi-Fi can drive it.
+
+1. `sh scripts/gen-pki.sh` creates `pki/esp32.key` (64 hex characters; it never overwrites an existing key) and prints the line to paste:
+   `#define TETHER_ESP32_KEY "<64 hex>"`
+2. Put that line in `hardware/esp32-rc/config.h` (replacing the placeholder) and flash. With the placeholder or any invalid key the car rejects every `V` packet and stays in failsafe (Serial: `key=MISSING`).
+3. The QNX image gets the same file as `/data/tether/keys/esp32.key` (`build-image.sh` copies `pki/`); `tether-vehicle` is started with `-E /data/tether/keys/esp32.key`.
+4. Boot nonce: at every boot the ESP32 draws 8 hex characters with `esp_random()` and sends them in every `S` status packet. The vehicle signs each `V <seq> <v> <steer> <hazard> <src>` with that nonce (`|E <nonce> <mac>`). After a reboot the nonce changes, so captured packets are useless. Until the vehicle has heard the nonce it sends `00000000`, which the car drops while answering `S`.
+5. The car accepts `seq` only if it is greater than the last accepted one, and has no sequence reset (that would reopen replay). The vehicle's `seq` must therefore keep increasing across vehicle restarts.
+6. `config.h` holds the key: do not commit it with a real key. `tools/esp32-sim.js` reads the same define, or `--key <file|64hex>`, so `node tools/esp32-sim.js --key pki/esp32.key` is a drop-in car for `tether-vehicle -E pki/esp32.key -e <host>`.
+
 ## 6. Calibration (all in `config.h`, mirror in the simulator automatically)
 
-Do these with the wheels off the ground and the simulator or QNX sending `V` packets. A quick way without QNX: `printf 'V 1 6 0.3 0 OPERATOR' | nc -u -w1 <car-ip> 4210` (repeat within 250 ms or the car failsafes; real tests use the stream).
+Do these with the wheels off the ground and the simulator or QNX sending `V` packets. Without QNX, rehearse with `tools/esp32-sim.js`; a hand-typed `nc` packet no longer works because every `V` needs the MAC and the current nonce (that is the point).
 
 1. **Servo centre**: send steer 0. Adjust `SERVO_CENTER_DEG` (usually 85-95) until the wheels point straight.
 2. **Servo direction**: send steer +0.3 (positive = left). If the wheels go right, set `SERVO_INVERT 1`.
@@ -147,12 +159,12 @@ Strap the phone on the car, camera facing forward, and open `https://<laptop-ip>
 1. `node tools/esp32-sim.js --selftest` passes on the laptop.
 2. Wire per section 4 with the **motor wires disconnected** (or wheels off the ground). Check polarity and a common ground; power the 5 V rail first.
 3. Flash; Serial shows the car IP. The onboard LED blinks (no packets yet = failsafe, hazard LEDs blinking).
-4. Send a `V` stream (the manual `nc` command from section 6 repeated, or QNX `tether-vehicle -e <car-ip>`): Serial goes `linked`, hazard stops blinking, `gapmax` is small (< 50 ms) and `rx` rate is about 50 Hz.
+4. Send a `V` stream (QNX `tether-vehicle -E <esp32.key> -e <car-ip>`): Serial goes `linked`, hazard stops blinking, `gapmax` is small (< 50 ms) and `rx` rate is about 50 Hz.
 5. Calibrate servo (centre, direction, gain) and motor direction (section 6). Reconnect the motors, wheels still off the ground.
 6. Start the station, QNX vehicle, a driver (`tools/autodrive.js` or the operator page). Confirm the wheels spin proportional to the simulated speed, and steering follows.
 7. Provoke an MRM or the envelope (the demo script): the real wheels slow with the sim car and stop (active brake) when the sim car stops; hazard LEDs blink when the sim hazard lights do.
 8. **Failsafe test:** while the wheels spin, **turn the laptop's Wi-Fi off** (or unplug QNX / stop `tether-vehicle`). The wheels must stop within about a quarter second, the steering centres, and Serial shows `FAILSAFE`. Check `gapmax` in the last pre-cut lines.
-9. Turn Wi-Fi back on; the car resumes after a fresh packet (it accepts restarted sequence numbers), with a smooth ramp.
+9. Turn Wi-Fi back on; the car resumes at the next valid packet (same nonce, higher seq), with a smooth ramp. If the ESP32 itself rebooted, the vehicle re-learns the nonce from the `S` packets within about 100 ms.
 10. Floor test at `MAX_DUTY` 0.35 on a clear surface with someone holding the battery switch, then the phone-on-car + `road.html` demo. Keep the Serial log as evidence (the simulator's `--csv` file from a rehearsal run is the expected curve to compare against).
 
 ## 10. Troubleshooting

@@ -167,7 +167,7 @@ function raf() {
     const h = pendingMeasure; pendingMeasure = null;
     const g = Math.max(0, Math.round(conn.now() - h.t_cap));
     g2gLast = g; g2gLocal = g2gLocal == null ? g : g2gLocal * 0.8 + g * 0.2;
-    conn.send({ type: 'g2g', frame: h.frame, g2g: g, cam: h.cam });
+    conn.send({ type: 'g2g', frame: h.frame, g2g: g, cam: h.cam, tv: Number.isFinite(h.tv) ? Math.round(h.tv) : 0 });   // tv: the frame header's TEL.tv echo (PROTOCOL 5.3)
   }
   const W = view.width, H = view.height, live = bmp && performance.now() - lastFrameAt < 1200;
   if (live) {

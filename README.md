@@ -6,7 +6,7 @@ Since December 2025, remote driving has been legal on German public roads (StVFe
 
 Tether runs on the car. Every 10 ms it decides how fast the remote driver may go, given the delay **measured right now**, the braking physics and the free space ahead. It clamps the driver's commands to that envelope, and it stops the car on its own (a minimal risk maneuver, MRM) when the link, the video or the latency fails. Every intervention goes into a tamper-evident log.
 
-[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) ![QNX](https://img.shields.io/badge/QNX%20OS-8.0-red) ![target](https://img.shields.io/badge/target-x86__64%20QEMU%2FKVM-informational) ![tests](https://img.shields.io/badge/tests-88%20unit%20%2B%20end--to--end-success)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) ![QNX](https://img.shields.io/badge/QNX%20OS-8.0-red) ![target](https://img.shields.io/badge/target-x86__64%20QEMU%2FKVM-informational) ![tests](https://img.shields.io/badge/tests-122%20unit%20%2B%20end--to--end-success)
 
 ---
 
@@ -213,7 +213,7 @@ On Windows, `scripts\tether.ps1 up` does the same through WSL, and also opens th
 
 ```bash
 cd qnx
-make test                      # 88 checks: envelope physics, clamping, geofence, MRM, anticipation, SHA-256, hash chain
+make test                      # 122 checks: envelope physics, clamping, geofence, MRM, anticipation, regulation, audit attacks, HMAC, keyed chain
 sh tests/integration_host.sh   # all 7 processes (POSIX emulation of message passing) + scripted station
 ```
 
@@ -278,7 +278,7 @@ Fault injection on the target:
 | Suite | Where | Checks |
 |---|---|---|
 | `tests/test_core.c` | host (gcc) **and QNX target** | 88: `v_max` satisfies `stop_dist(v_max) = d_free` across 36 (d, t) pairs; monotonic in latency and distance; 80 km/h cap; clamping (throttle clamped, braking passes); lateral-acceleration steering limit; geofence and obstacle ray geometry; closed loop at full throttle stops before the obstacle for 0.1/0.3/0.6 s latency; MRM stop distance and hold; latency window p95 and expiry; latency trend, connectivity map, anticipation only ever tightens; SHA-256 test vectors; tamper detection |
-| `tests/integration_host.sh` | Linux host | all processes + scripted station: 27 end-to-end checks |
+| `tests/integration_host.sh` | Linux host | all processes + scripted station (signed): 58 end-to-end checks, including adversarial ones (unsigned, forged, replayed, non-finite, loosening) |
 | `tests/integration_qnx.sh` | **QNX 8.0 in QEMU** | unit tests on target, unauthorised actuation refused, the same end-to-end scenarios (envelope, latency MRM, link loss, anticipation, two-operator handover, kills with real SLM restarts), zero collisions, hash chain verified on target |
 | `tests/secpol_verify.sh` | **QNX 8.0, secure image** | policy compiled into `/proc/boot/secpol.bin`; a root shell is refused at the vehicle channel by the kernel; then the full end-to-end suite on the secure system |
 | `tools/impairment-matrix.js` | **QNX 8.0, secure image** | 7 network profiles (Wi-Fi good/degraded, walking away, synthetic cellular traces, handover spikes, link cut) × N runs at full throttle demand; invariants: no collision, inside the geofence, speed within the envelope, every link loss ends in a controlled stop, no unexplained MRM. Results: [docs/RESULTS.md](docs/RESULTS.md) |
@@ -312,7 +312,7 @@ MRM_COMPLETE          envelope restarted while moving | stopped in 21.1 m and 3.
 # tether-ctl -U 1102 actuate 3.0
 uid 1102 writing accel 3.0 m/s^2 directly to the vehicle ... REFUSED: Operation not permitted
 # tether-verify /data/tether/log/events.log
-OK: 33 events, SHA-256 chain intact
+OK: 49 events, keyed chain intact and ends at the authenticated head (record 49)
 ```
 
 Latency figures in Tether are the network's and the video pipeline's, measured by Tether's own software. They are not QNX performance figures, and this project publishes no QNX benchmarks and no comparisons with other operating systems.
@@ -365,7 +365,7 @@ qnx/
   src/envelope/main.c        envelope controller
   src/mrm/main.c             MRM executor + envelope watchdog
   src/vehicle/main.c         vehicle model + actuation authorisation (ConnectClientInfoExt)
-  src/recorder/main.c        tamper-evident recorder
+  src/recorder/main.c        keyed (HMAC-SHA256) recorder with an authenticated head record
   src/link/main.c            UDP link to the station
   src/video/main.c           video timing -> latency observer
   src/tools/                 tether-ctl, tether-verify

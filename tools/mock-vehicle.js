@@ -1,41 +1,25 @@
 #!/usr/bin/env node
 'use strict';
 /*
- * Mock of the QNX vehicle side (tether-link + tether-video), UDP protocol per docs/PROTOCOL.md.
+ * Mock of the QNX vehicle side (tether-link + tether-video), protocol v5 (docs/PROTOCOL.md section 5).
  * Only for testing the station without QNX.
- *   node tools/mock-vehicle.js [--host 127.0.0.1] [--link 47000] [--video 47001] [--key <repo>/link.key]
- * Protocol v4 (docs/PROTOCOL.md section 4): every datagram carries `|H <seq> <mac>` (HMAC-SHA256, per direction and
- * channel, strictly increasing seq); unsigned/bad/replayed datagrams are dropped and counted (TEL auth_rej);
- * non-finite command fields are rejected; INJECT can only tighten; the car measures the loop with the echoed tv.
+ *   node tools/mock-vehicle.js [--host 127.0.0.1] [--link 47000] [--video 47001] [--pki <repo>/pki] [--quiet]
+ * Two outbound TLS 1.3 connections (mutual certificates: ca.crt, vehicle.crt, vehicle.key; server name
+ * tether-station), newline-framed messages, reconnect every 1 s. Non-finite command fields are rejected; INJECT can
+ * only tighten; the car measures the loop with the echoed tv (CMD echo and video G2G tv_cap).
  */
-const dgram = require('dgram');
+const tls = require('tls');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 function arg(n, d) { const a = process.argv.slice(2); const i = a.indexOf('--' + n); return i >= 0 ? a[i + 1] : d; }
 const HOST = arg('host', '127.0.0.1'), LINK = +arg('link', 47000), VIDEO = +arg('video', 47001);
 const quiet = process.argv.includes('--quiet');
-const KEYF = arg('key', path.join(__dirname, '..', 'link.key'));
-let KEY = null;
-try { const t = fs.readFileSync(KEYF, 'utf8').trim().split(/\s+/)[0]; if (/^[0-9a-fA-F]{64}$/.test(t)) KEY = Buffer.from(t, 'hex'); } catch (_) { /* below */ }
-if (!KEY) { console.error('mock-vehicle: no usable link key at ' + KEYF + ' (run scripts/gen-link-key.sh or pass --key)'); process.exit(2); }
-const macOf = (chan, seq, payload) => crypto.createHmac('sha256', KEY).update(chan + '\n' + seq + '\n').update(payload).digest('hex').slice(0, 32);
-const txSeq = { 'V>S:link': BigInt(Date.now()) * 1000n, 'V>S:video': BigInt(Date.now()) * 1000n };
-const rxSeq = { 'S>V:link': 0n, 'S>V:video': 0n };
-let authRej = 0;
-const sign = (chan, str) => { const q = ++txSeq[chan]; return str + ' |H ' + q + ' ' + macOf(chan, q, str); };
-function verify(chan, buf) {
-  const s = buf.toString('utf8'), i = s.lastIndexOf(' |H ');
-  if (i < 0) { authRej++; return null; }
-  const m = /^(\d{1,20}) ([0-9a-f]{32})$/.exec(s.slice(i + 4).trim());
-  if (!m) { authRej++; return null; }
-  const payload = s.slice(0, i);
-  if (!crypto.timingSafeEqual(Buffer.from(macOf(chan, m[1], payload), 'hex'), Buffer.from(m[2], 'hex'))) { authRej++; return null; }
-  const q = BigInt(m[1]);
-  if (q <= rxSeq[chan]) { authRej++; return null; }
-  rxSeq[chan] = q;
-  return payload;
-}
+const PKI = path.resolve(arg('pki', path.join(__dirname, '..', 'pki')));
+let CREDS;
+try { CREDS = { ca: fs.readFileSync(path.join(PKI, 'ca.crt')), cert: fs.readFileSync(path.join(PKI, 'vehicle.crt')), key: fs.readFileSync(path.join(PKI, 'vehicle.key')) }; }
+catch (e) { console.error('mock-vehicle: no usable PKI in ' + PKI + ' (ca.crt, vehicle.crt, vehicle.key; run scripts/gen-pki.sh or pass --pki)'); process.exit(2); }
+let authRej = 0; // kept in TEL for dashboards: TLS refusals on the vehicle side
 
 const A_BRAKE = 6 * 0.7, V_CAP = 80 / 3.6, WHEEL = 2.7, MARGIN = 2.0;
 const T0 = Date.now(), vnow = () => Date.now() - T0;
@@ -101,11 +85,30 @@ function obsDist() {
   return best;
 }
 
-// ---- sockets
-const link = dgram.createSocket('udp4'), video = dgram.createSocket('udp4');
-const tx = (s, port, chan, str) => s.send(sign(chan, str), port, HOST, () => { });
-const txl = str => tx(link, LINK, 'V>S:link', str);
-const txv = str => tx(video, VIDEO, 'V>S:video', str);
+// ---- TLS 1.3 client connections (reconnect every 1 s)
+function chan(name, port, onLine) {
+  const c = { name, sock: null };
+  const connect = () => {
+    const sock = tls.connect({ host: HOST, port, servername: 'tether-station', ca: CREDS.ca, cert: CREDS.cert, key: CREDS.key,
+      minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3' });
+    let buf = '';
+    sock.setNoDelay(true); sock.setEncoding('utf8');
+    sock.on('secureConnect', () => { c.sock = sock; if (!quiet) console.log(name, 'TLS up', sock.getProtocol(), sock.getCipher().name); if (name === 'link') setTimeout(() => txl('MAP ' + JSON.stringify(MAP)), 50); });
+    sock.on('data', d => {
+      buf += d;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); onLine(line); }
+      if (buf.length > 65536) sock.destroy();
+    });
+    sock.on('error', e => { if (e.code === 'ERR_TLS_CERT_ALTNAME_INVALID' || /certificate|alert/i.test(e.message)) authRej++; });
+    sock.on('close', () => { if (c.sock === sock) c.sock = null; setTimeout(connect, 1000); });
+  };
+  connect();
+  c.send = str => { const s = c.sock; if (s && s.writable && !s.destroyed) { try { s.write(str + '\n'); } catch (_) { } } };
+  return c;
+}
+const txl = str => linkCh.send(str);
+const txv = str => videoCh.send(str);
 let evSeq = 0, prevHash = '0';
 function evt(type, detail) {
   const o = { seq: ++evSeq, t: vnow(), type, detail: detail || '' };
@@ -117,9 +120,7 @@ function evt(type, detail) {
 
 const finite = x => typeof x === 'number' && Number.isFinite(x);
 const fnum = s => (s !== undefined && /^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/.test(s)) ? +s : NaN;
-link.on('message', msg => {
-  const payload = verify('S>V:link', msg);
-  if (payload === null) return;
+function onLinkLine(payload) {
   lastLinkPkt = Date.now();
   const p = payload.trim().split(' ');
   switch (p[0]) {
@@ -155,8 +156,7 @@ link.on('message', msg => {
       }
       break;
   }
-});
-link.on('error', () => { }); video.on('error', () => { });
+}
 
 function tryArm(id) {
   const healthy = (Date.now() - (S.cmdT || 0)) < 300 && S.total < 600;
@@ -166,24 +166,25 @@ function tryArm(id) {
   } else evt('ARM_REJECTED', `v=${S.v.toFixed(1)} healthy=${healthy}`);
 }
 
-// G2G arrives on the *video* socket's peer: station sends it to our video socket address
-video.on('message', msg => {
-  const payload = verify('S>V:video', msg);
-  if (payload === null) return;
+// G2G arrives on the video channel: G2G <frame> <g2g> <cam> <tv_cap>
+function onVideoLine(payload) {
   const p = payload.trim().split(' ');
   if (p[0] !== 'G2G') return;
   const g = fnum(p[2]);
   if (!finite(g) || g < 0 || g > 60000) return;
   S.g2g = g; S.lastG2g = Date.now(); S.haveG2g = true;
   S.g2gList.push(g); if (S.g2gList.length > 40) S.g2gList.shift();
-});
+  // 5.3: car-measured video loop from the echoed frame-header tv (accepted only for 0 <= loop <= 10 s)
+  const tvc = fnum(p[4]);
+  if (finite(tvc) && tvc > 0) { const loop = vnow() - tvc; if (loop >= 0 && loop <= 10000) { S.loopList.push(loop); if (S.loopList.length > 40) S.loopList.shift(); S.vloopN = (S.vloopN || 0) + 1; if (process.argv.includes('--debug') && S.vloopN % 40 === 1) console.log('video loop', loop, 'ms (tv_cap', tvc + ')'); } }
+}
+const linkCh = chan('link', LINK, onLinkLine), videoCh = chan('video', VIDEO, onVideoLine);
 
 setInterval(() => txl('HELLO link 1'), 1000);
 setInterval(() => txv('HELLO video 1'), 500);
 let pingSeq = 0;
 setInterval(() => txl(`PING ${++pingSeq} ${vnow()}`), 100);
 setInterval(() => txl('MAP ' + JSON.stringify(MAP)), 5000);
-setTimeout(() => txl('MAP ' + JSON.stringify(MAP)), 200);
 setTimeout(() => evt('BOOT', 'mock vehicle online'), 400);
 
 // ---- v2 anticipation: learned connectivity grid + trend
@@ -303,4 +304,4 @@ function tel() {
 let last = Date.now();
 setInterval(() => { const n = Date.now(), dt = Math.min(0.1, (n - last) / 1000); last = n; step(dt); }, 20);
 setInterval(tel, 50);
-console.log(`mock vehicle -> ${HOST} link:${LINK} video:${VIDEO}`);
+console.log(`mock vehicle -> ${HOST} link:${LINK} video:${VIDEO} (TLS 1.3, pki ${PKI})`);

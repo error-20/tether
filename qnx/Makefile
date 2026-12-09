@@ -10,16 +10,16 @@ TARGET ?= host
 ifeq ($(TARGET),qnx)
   CC      := qcc -Vgcc_ntox86_64
   OUT     := build/qnx-x86_64
-  LDLIBS  := -lm -lsocket
+  LDLIBS  := -lm -lsocket -lssl -lcrypto
 else
   CC      ?= gcc
   OUT     := build/host
-  LDLIBS  := -lm -lpthread
+  LDLIBS  := -lm -lpthread -lssl -lcrypto
 endif
 
 CFLAGS  := -std=gnu11 -O2 -g -Wall -Wextra -Wno-unused-parameter -Iinclude -D_GNU_SOURCE
 CORE    := src/core/tether_core.c src/core/tether_chain.c
-COMMON  := src/common/tipc.c src/common/rt.c src/common/evq.c src/common/latclient.c src/common/udp.c
+COMMON  := src/common/tipc.c src/common/rt.c src/common/evq.c src/common/latclient.c src/common/udp.c src/common/tlschan.c
 
 BINS := tether-vehicle tether-envelope tether-mrm tether-latency tether-recorder \
         tether-link tether-video tether-ctl tether-verify test_core
@@ -43,7 +43,7 @@ $(OUT)/%: | $(OUT)
 $(OUT):
 	mkdir -p $@
 
-$(addprefix $(OUT)/,$(BINS)): include/tether.h include/tipc.h include/evq.h include/latclient.h include/udp.h
+$(addprefix $(OUT)/,$(BINS)): include/tether.h include/tipc.h include/evq.h include/latclient.h include/udp.h include/tlschan.h
 
 qnx:
 	$(MAKE) TARGET=qnx

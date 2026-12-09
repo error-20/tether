@@ -19,9 +19,54 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/socket.h>
 #include "udp.h"
 
 /* -e host[:port] or -e /path/file (first non-comment token). Empty -> disabled. */
+static uint8_t g_esp_key[32];
+static int g_esp_key_ok;
+static char g_esp_nonce[9] = "00000000";
+
+/* Mirror packet to the ESP32, authenticated with the ESP32's current nonce. */
+static void mirror_send(int fd, uint32_t unused_seq, const tether_vstate_t *st)
+{
+    /* The ESP32 accepts only strictly increasing seq (no replay window), so
+     * the seq must keep increasing across restarts of THIS process: derive it
+     * from the wall clock in 20 ms units (the 50 Hz rate), never below the last.
+     * It wraps every ~2.7 years; an ESP32 reboot resets both sides. */
+    static uint32_t last;
+    (void)unused_seq;
+    uint32_t seq = (uint32_t)(tether_wall_ms() / 20ull);
+    if (seq <= last) seq = last + 1;
+    last = seq;
+    char payload[128], mac[33], line[200];
+    int n = snprintf(payload, sizeof(payload), "V %u %.3f %.4f %d %s", seq, st->v, st->steer,
+                     st->hazard ? 1 : 0, tether_src_name((tether_src_t)st->src));
+    char msg[180];
+    int m = snprintf(msg, sizeof(msg), "V\n%s\n%s", g_esp_nonce, payload);
+    uint8_t d[32];
+    thmac_sha256(g_esp_key, 32, msg, (size_t)m, d);
+    thex(d, 16, mac);
+    int k = snprintf(line, sizeof(line), "%.*s |E %s %s", n, payload, g_esp_nonce, mac);
+    send(fd, line, (size_t)k, 0);
+}
+
+/* S <seq_echo> <rssi> <battery_mv> <nonce>: learn the ESP32's nonce. */
+static void mirror_poll(int fd)
+{
+    char b[256];
+    for (int i = 0; i < 16; i++) {
+        ssize_t n = recv(fd, b, sizeof(b) - 1, 0);
+        if (n <= 0) return;
+        b[n] = 0;
+        unsigned seq; int rssi, mv; char nonce[16];
+        if (sscanf(b, "S %u %d %d %15s", &seq, &rssi, &mv, nonce) == 4 && strlen(nonce) == 8) {
+            if (strcmp(nonce, g_esp_nonce) != 0) tlog("ESP32 nonce %s (car rebooted or first contact)", nonce);
+            memcpy(g_esp_nonce, nonce, 9);
+        }
+    }
+}
+
 static int mirror_open(const char *arg)
 {
     char buf[128] = "";
@@ -49,7 +94,9 @@ int main(int argc, char **argv)
 {
     int uid = 0, opt, strict = 1;
     const char *mirror_arg = NULL;
-    while ((opt = getopt(argc, argv, "U:oe:")) != -1) {
+    const char *esp_key = "/data/tether/keys/esp32.key";
+    while ((opt = getopt(argc, argv, "U:oe:E:")) != -1) {
+        if (opt == 'E') esp_key = optarg;
         if (opt == 'e') mirror_arg = optarg;   /* physical car (ESP32), docs/PROTOCOL.md 1b */
         if (opt == 'U') uid = atoi(optarg);
         if (opt == 'o') strict = 0;            /* open mode: no uid check (development) */
@@ -67,6 +114,13 @@ int main(int argc, char **argv)
     tipc_srv_t *srv = tipc_server(TETHER_SVC_VEHICLE);
     if (!srv) return 1;
     int mirror = mirror_open(mirror_arg);
+    if (mirror >= 0) {
+        g_esp_key_ok = tether_load_key(esp_key, g_esp_key) == 0;
+        if (!g_esp_key_ok) {   /* fail closed: no unauthenticated commands to a physical car */
+            tlog("ESP32 key %s missing: physical-car mirror DISABLED", esp_key);
+            close(mirror); mirror = -1;
+        }
+    }
     uint32_t mirror_seq = 0;
     if (rt_drop_privileges(uid) != 0) tlog("drop privileges to %d failed", uid);
     if (tipc_timer(srv, 10000000ull, TPULSE_TICK, 40) != 0) { tlog("timer: %s", strerror(errno)); return 1; }
@@ -98,9 +152,10 @@ int main(int argc, char **argv)
                 eff.accel = -prof.a_mrm; eff.hazard = true; eff.src = SRC_NONE;
             } else failsafe = false;
             tether_vehicle_step(&st, &eff, &prof, dt);
-            if (mirror >= 0 && (++mirror_seq & 1) == 0)   /* 50 Hz, non-blocking */
-                udp_sendf(mirror, "V %u %.3f %.4f %d %s", mirror_seq / 2, st.v, st.steer,
-                          st.hazard ? 1 : 0, tether_src_name((tether_src_t)st.src));
+            if (mirror >= 0 && (++mirror_seq & 1) == 0) {   /* 50 Hz, non-blocking */
+                mirror_poll(mirror);
+                mirror_send(mirror, mirror_seq / 2, &st);
+            }
             continue;
         }
 
