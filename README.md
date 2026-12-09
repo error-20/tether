@@ -284,6 +284,14 @@ Fault injection on the target:
 | `tools/impairment-matrix.js` | **QNX 8.0, secure image** | 7 network profiles (Wi-Fi good/degraded, walking away, synthetic cellular traces, handover spikes, link cut) × N runs at full throttle demand; invariants: no collision, inside the geofence, speed within the envelope, every link loss ends in a controlled stop, no unexplained MRM. Results: [docs/RESULTS.md](docs/RESULTS.md) |
 | `tests/full_campaign.sh` | QNX | all of the above in one command |
 
+**Impairment matrix on the secure QNX image** ([docs/RESULTS.md](docs/RESULTS.md)): 6 network profiles × 5 runs at full throttle demand.
+
+> **In 30 of 30 runs the car never left the envelope, never collided, and every link loss ended in a controlled stop.** There were zero unexplained MRMs; 6 fail-safe stops occurred, each backed by the vehicle's own record of a command gap.
+
+The first matrix run did not look like this. It found two real bugs, and both are now fixed with regression tests:
+- **Obstacles were checked only straight ahead.** A car steering back towards a van it had just passed grazed it. The envelope now also checks the arc the car is steering onto.
+- **Actuation lag let the car run about 0.7 m/s over a falling `v_max`.** The controller now aims 0.6 m/s under the limit.
+
 Recorded on the QNX target (excerpts from the event log):
 
 ```
