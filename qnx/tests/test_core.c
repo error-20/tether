@@ -1,0 +1,297 @@
+/*
+ * Unit tests for the Tether safety core. Runs on the host and on QNX.
+ *   make test            (host)
+ *   /data/tether/bin/test_core   (QNX target)
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include "tether.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int g_fail, g_pass;
+#define CHECK(cond, ...) do { if (cond) g_pass++; else { g_fail++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+#define NEAR(a, b, tol) (fabs((a) - (b)) <= (tol))
+
+static void test_vmax_physics(void)
+{
+    /* Defining property: at v_max the stopping distance equals the free space. */
+    double ds[] = { 5, 12, 25, 40, 80, 150 };
+    double ts[] = { 0.0, 0.1, 0.3, 0.6, 1.0, 2.0 };
+    for (size_t i = 0; i < sizeof(ds) / sizeof(ds[0]); i++)
+        for (size_t j = 0; j < sizeof(ts) / sizeof(ts[0]); j++) {
+            double v = tether_vmax_for(ds[i], ts[j], 4.5);
+            double s = tether_stop_dist(v, ts[j], 4.5);
+            CHECK(NEAR(s, ds[i], 1e-6), "stop_dist(v_max(d=%.0f,t=%.1f)) = %.6f", ds[i], ts[j], s);
+        }
+    /* Monotonic: more latency -> lower v_max; more free space -> higher v_max. */
+    CHECK(tether_vmax_for(40, 0.6, 4.5) < tether_vmax_for(40, 0.3, 4.5), "latency monotonic");
+    CHECK(tether_vmax_for(60, 0.3, 4.5) > tether_vmax_for(40, 0.3, 4.5), "distance monotonic");
+    CHECK(tether_vmax_for(0, 0.3, 4.5) == 0.0, "zero free space -> zero speed");
+    CHECK(tether_vmax_for(-3, 0.3, 4.5) == 0.0, "negative free space -> zero speed");
+    /* Spec example: 50 km/h with 300 ms is ~4.2 m blind. */
+    CHECK(NEAR(50 / 3.6 * 0.3, 4.17, 0.01), "50 km/h * 300 ms = 4.17 m");
+}
+
+static void test_envelope_cap_and_clamp(void)
+{
+    tether_profile_t p; tether_world_t w; tether_vstate_t s; tether_env_out_t e;
+    tether_profile_default(&p);
+    tether_world_default(&w);
+    w.n_obs = 0;
+    p.cam_range = 500;                       /* huge free space: the cap must bind */
+    tether_vehicle_init(&s, &w);
+    s.x = 0; s.y = 0; s.hdg = 0;             /* centre of approved area, heading east */
+    tether_envelope_compute(&p, &w, &s, 0.1, &e);
+    CHECK(NEAR(e.v_max, 80 / 3.6, 1e-9), "80 km/h cap binds (v_max=%.2f)", e.v_max);
+
+    /* Operator floors it above v_max: must be clamped to deceleration. */
+    p.cam_range = 30;
+    tether_envelope_compute(&p, &w, &s, 0.5, &e);
+    s.v = e.v_max + 5;
+    tether_opcmd_t op = { 1.0, 0.0, 0.0 };
+    tether_actuate_t a;
+    tether_envelope_clamp(&p, &s, &op, &e, &a);
+    CHECK(e.clamped && a.src == SRC_ENVELOPE && a.accel < 0, "over v_max: clamped to braking (a=%.2f)", a.accel);
+
+    /* Operator brakes hard: never overridden. */
+    op.throttle = 0; op.brake = 1;
+    tether_envelope_clamp(&p, &s, &op, &e, &a);
+    CHECK(!e.clamped && a.src == SRC_OPERATOR && NEAR(a.accel, -p.a_brake_max, 1e-9), "operator braking passes through");
+
+    /* Below v_max a gentle throttle passes through. */
+    s.v = 1.0; op.throttle = 0.1; op.brake = 0;
+    tether_envelope_clamp(&p, &s, &op, &e, &a);
+    CHECK(!e.clamped && a.src == SRC_OPERATOR, "gentle throttle below v_max passes");
+
+    /* Steering limited at speed (lateral acceleration). */
+    s.v = 20; op.steer = 1.0;
+    tether_envelope_clamp(&p, &s, &op, &e, &a);
+    double lat_acc = s.v * s.v * tan(a.steer) / p.wheelbase;
+    CHECK(fabs(lat_acc) <= 4.0 + 1e-6, "lateral acceleration limited (%.2f m/s^2)", lat_acc);
+
+    /* Steering sign (docs/PROTOCOL.md): steer -1 = left = counter-clockwise. */
+    {
+        tether_vstate_t c; tether_vehicle_init(&c, &w);
+        c.x = 0; c.y = 0; c.hdg = 0; c.v = 5;
+        tether_opcmd_t left = { 0.2, 0, -1.0 };
+        tether_env_out_t e2; tether_actuate_t a2;
+        for (int i = 0; i < 100; i++) {
+            tether_envelope_compute(&p, &w, &c, 0.2, &e2);
+            tether_envelope_clamp(&p, &c, &left, &e2, &a2);
+            tether_vehicle_step(&c, &a2, &p, 0.01);
+        }
+        CHECK(c.hdg > 0.05 && c.y > 0, "steer -1 turns left (hdg %.2f rad, y %.2f m)", c.hdg, c.y);
+    }
+}
+
+static void test_geometry(void)
+{
+    tether_world_t w;
+    tether_world_default(&w);
+    CHECK(tether_point_in_poly(w.fence, w.n_fence, 0, 0), "origin inside approved area");
+    CHECK(!tether_point_in_poly(w.fence, w.n_fence, -100, 80), "north-west corner outside approved area");
+    /* Heading west on the north straight from x=0: fence at x=-40. */
+    double d = tether_ray_poly(w.fence, w.n_fence, 0, 80, M_PI);
+    CHECK(NEAR(d, 40, 1e-6), "ray to fence = %.3f (expect 40)", d);
+    /* Obstacle in path: cyclist at (60,-82.5) r 1.2, from (0,-80) heading east. */
+    double o = tether_ray_obstacles(&w, 0, -80, 0, 2.2, 200);
+    CHECK(NEAR(o, 58.8, 1e-6), "obstacle distance = %.3f (expect 58.8)", o);
+    /* Swerve 3 m left (y = -77): cyclist out of corridor. */
+    o = tether_ray_obstacles(&w, 0, -77, 0, 2.2, 200);
+    CHECK(o >= 200, "swerved past obstacle (%.1f)", o);
+    /* Matrix finding: swerved 2 m left past the van (x 152.5, y 10), steering back
+     * right while level with it. The straight ray sees nothing; the arc must. */
+    {
+        double straight = tether_ray_obstacles(&w, 147.5, 4.0, M_PI / 2 - 0.10, 2.2, 80);
+        double arc = tether_arc_obstacles(&w, 147.5, 4.0, M_PI / 2 - 0.10, -tan(0.25) / 2.7, 1.2, 80);
+        CHECK(arc < 8.0 && arc < straight, "steering back towards the van: arc sees it at %.1f m (straight ray %.1f m)", arc, straight);
+        double clear = tether_arc_obstacles(&w, 147.5, 4.0, M_PI / 2, 0.0, 1.2, 80);
+        CHECK(clear >= 80, "driving straight past with 5 m clearance: arc clear (%.1f)", clear);
+    }
+    CHECK(tether_world_contact(&w, 60, -82.5, 1.0) == 1, "contact with the cyclist detected");
+    CHECK(tether_world_contact(&w, 60, -78.0, 1.0) == -1, "passing 4.5 m away is no contact");
+    char json[4096];
+    CHECK(tether_world_to_json(&w, json, sizeof(json)) > 100, "world json");
+    CHECK(strstr(json, "\"fence\"") && strstr(json, "cyclist"), "world json content");
+}
+
+static void test_envelope_geofence(void)
+{
+    tether_profile_t p; tether_world_t w; tether_vstate_t s; tether_env_out_t e;
+    tether_profile_default(&p);
+    tether_world_default(&w);
+    tether_vehicle_init(&s, &w);
+    s.x = -20; s.y = 80; s.hdg = M_PI;       /* 20 m before the approved-area boundary */
+    tether_envelope_compute(&p, &w, &s, 0.3, &e);
+    CHECK(NEAR(e.d_fence, 20, 1e-6), "d_fence %.2f", e.d_fence);
+    CHECK(NEAR(e.d_free, 20 - p.d_margin, 1e-6), "geofence bounds free space (%.2f)", e.d_free);
+    CHECK(tether_stop_dist(e.v_max, 0.3, p.a_brake) <= 20 - p.d_margin + 1e-6, "can stop before the boundary");
+}
+
+static void test_vehicle_and_mrm(void)
+{
+    tether_profile_t p; tether_world_t w; tether_vstate_t s;
+    tether_profile_default(&p);
+    tether_world_default(&w);
+    tether_vehicle_init(&s, &w);
+    tether_actuate_t a = { 2.0, 0, false, SRC_OPERATOR };
+    for (int i = 0; i < 500; i++) tether_vehicle_step(&s, &a, &p, 0.01);
+    CHECK(s.v > 8 && s.v < 11, "accelerates (v=%.2f after 5 s)", s.v);
+    double v0 = s.v, x0 = s.odo;
+    int steps = 0;
+    while (s.v > 0.0 && steps < 2000) { tether_mrm_command(&p, &s, &a); tether_vehicle_step(&s, &a, &p, 0.01); steps++; }
+    double dist = s.odo - x0, t = steps * 0.01;
+    CHECK(s.v == 0.0, "MRM reaches standstill");
+    CHECK(s.hazard, "hazards on during MRM");
+    double expect = v0 * v0 / (2 * p.a_mrm);
+    CHECK(dist < expect * 1.2 + 1.0 && dist > expect * 0.6, "MRM distance %.1f m (ideal %.1f)", dist, expect);
+    CHECK(t < v0 / p.a_mrm + 0.6, "MRM time %.2f s", t);
+    for (int i = 0; i < 100; i++) { tether_mrm_command(&p, &s, &a); tether_vehicle_step(&s, &a, &p, 0.01); }
+    CHECK(s.v == 0.0, "holds at standstill");
+}
+
+static void test_closed_loop_latency_response(void)
+{
+    /* Drive toward an obstacle with full throttle; the envelope must stop the
+     * car before it, for any latency the envelope is told about. */
+    double lats[] = { 0.1, 0.3, 0.6 };
+    for (int k = 0; k < 3; k++) {
+        tether_profile_t p; tether_world_t w; tether_vstate_t s; tether_env_out_t e;
+        tether_profile_default(&p);
+        tether_world_default(&w);
+        tether_vehicle_init(&s, &w);
+        s.x = -60; s.y = -80; s.hdg = 0;   /* cyclist at x = 60 - 1.2 */
+        tether_opcmd_t op = { 1.0, 0, 0 };
+        tether_actuate_t a;
+        double max_v = 0, over_t = 0, over_peak = 0, over_worst = 0;
+        int i3_violation = 0;
+        for (int i = 0; i < 6000; i++) {
+            tether_envelope_compute(&p, &w, &s, lats[k], &e);
+            tether_envelope_clamp(&p, &s, &op, &e, &a);
+            tether_vehicle_step(&s, &a, &p, 0.01);
+            if (s.v > max_v) max_v = s.v;
+            /* matrix invariant I3: never more than 0.5 m/s over v_max for longer
+             * than the braking allowance (excess/4.5 + 0.3 s) */
+            double ex = s.v - e.v_max;
+            if (ex > 0.5) { over_t += 0.01; if (ex > over_peak) over_peak = ex; }
+            else { if (over_t > over_worst) over_worst = over_t; over_t = 0; over_peak = 0; }
+            if (over_t > over_peak / 4.5 + 0.3) i3_violation = 1;
+        }
+        CHECK(!i3_violation, "lat %.1f s: speed stays within the envelope (I3), worst excursion %.2f s", lats[k], over_worst);
+        double gap = (60 - 1.2) - (s.x + 0.0);
+        CHECK(gap > 0.5, "lat %.1f s: stopped %.2f m before obstacle (max %.1f km/h)", lats[k], gap, max_v * 3.6);
+        CHECK(s.v < 0.5, "lat %.1f s: at (near) standstill, v=%.2f", lats[k], s.v);
+    }
+}
+
+static void test_latency_window(void)
+{
+    tether_latwin_t w;
+    memset(&w, 0, sizeof(w));
+    uint64_t t = 1000000000ull;
+    for (int i = 1; i <= 100; i++) tether_latwin_add(&w, i, t + (uint64_t)i * 1000000ull);
+    double mean, p95, last;
+    int n = tether_latwin_stats(&w, t + 100000000ull, 2000, &mean, &p95, &last);
+    CHECK(n == TETHER_LAT_WIN, "window holds last %d (n=%d)", TETHER_LAT_WIN, n);
+    CHECK(NEAR(last, 100, 1e-6), "last sample");
+    CHECK(p95 >= 95 && p95 <= 100, "p95 = %.1f", p95);
+    n = tether_latwin_stats(&w, t + 10000000000ull, 2000, &mean, &p95, &last);
+    CHECK(n == 0, "old samples expire");
+}
+
+static void test_anticipation(void)
+{
+    /* Trend: latency rising 200 ms/s over the last second. */
+    tether_latwin_t w;
+    memset(&w, 0, sizeof(w));
+    uint64_t t0 = 5000000000ull;
+    for (int i = 0; i <= 20; i++) tether_latwin_add(&w, 100 + 200.0 * i * 0.05, t0 + (uint64_t)i * 50000000ull);
+    double tr = tether_latwin_trend(&w, t0 + 1000000000ull, 1000);
+    CHECK(NEAR(tr, 200, 1.0), "trend %.2f ms/s (expect 200)", tr);
+    memset(&w, 0, sizeof(w));
+    for (int i = 0; i <= 20; i++) tether_latwin_add(&w, 150, t0 + (uint64_t)i * 50000000ull);
+    CHECK(NEAR(tether_latwin_trend(&w, t0 + 1000000000ull, 1000), 0, 1e-6), "flat trend = 0");
+
+    /* Coverage map learns, remembers bad spots, ignores out-of-map points. */
+    static tether_covmap_t m;
+    memset(&m, 0, sizeof(m));
+    CHECK(tether_cov_lookup(&m, 5, 5) == 0, "unknown cell = 0");
+    for (int i = 0; i < 100; i++) tether_cov_update(&m, 5, 5, 500);
+    CHECK(NEAR(tether_cov_lookup(&m, 5, 5), 500, 1), "learned 500 ms");
+    for (int i = 0; i < 100; i++) tether_cov_update(&m, 5, 5, 200);
+    double after = tether_cov_lookup(&m, 5, 5);
+    CHECK(after > 350 && after < 500, "bad spot decays slowly (%.0f after 1 s of good)", after);
+    tether_cov_update(&m, 9999, 9999, 300);
+    CHECK(m.n_known == 1, "out-of-map ignored (n=%u)", m.n_known);
+
+    /* Anticipate: a remembered dead zone 20 m ahead tightens the envelope. */
+    tether_vstate_t s;
+    memset(&s, 0, sizeof(s));
+    s.x = -20; s.y = 5; s.hdg = 0; s.v = 10;
+    tether_anticip_t a;
+    tether_anticipate(220, 0, &m, &s, &a);
+    CHECK(a.ant == ANT_COVERAGE && a.used > 300 && a.used <= 220 + 400, "coverage anticipation (used %.0f)", a.used);
+    tether_anticipate(220, 300, NULL, &s, &a);
+    CHECK(a.ant == ANT_TREND && NEAR(a.used, 370, 1e-6), "trend anticipation (used %.0f)", a.used);
+    tether_anticipate(220, 20, NULL, &s, &a);
+    CHECK(a.ant == ANT_NONE && a.used == 220, "small trend ignored");
+    s.hdg = M_PI;   /* driving away from the dead zone */
+    tether_anticipate(220, 0, &m, &s, &a);
+    CHECK(a.ant == ANT_NONE, "dead zone behind: no anticipation");
+    /* Anticipation only tightens: v_max(used) <= v_max(total). */
+    CHECK(tether_vmax_for(37, 0.5, 4.5) <= tether_vmax_for(37, 0.22, 4.5), "anticipation never loosens");
+}
+
+static void test_hash_chain(void)
+{
+    char hex[65];
+    tsha256_hex("abc", 3, hex);
+    CHECK(!strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), "sha256(abc)");
+    tsha256_hex("", 0, hex);
+    CHECK(!strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"), "sha256('')");
+    tsha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56, hex);
+    CHECK(!strcmp(hex, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"), "sha256(448-bit)");
+
+    char path[] = "/tmp/tether_test_chain.log";
+    FILE *f = fopen(path, "w");
+    char prev[65], h[65], line[512];
+    memset(prev, '0', 64); prev[64] = 0;
+    for (int i = 1; i <= 5; i++) {
+        char d[32]; snprintf(d, sizeof(d), "event %d | with pipe", i);
+        tether_chain_line((uint32_t)i, 1000 + i, "TEST", d, prev, h, line, sizeof(line));
+        fputs(line, f);
+        memcpy(prev, h, 65);
+    }
+    fclose(f);
+    int bad; char err[128];
+    int n = tether_chain_verify_file(path, &bad, err, sizeof(err));
+    CHECK(n == 5 && bad == 0, "intact chain verifies (%d, %s)", n, err);
+
+    /* Tamper: change one character in line 3. */
+    f = fopen(path, "r+");
+    char all[4096]; size_t L = fread(all, 1, sizeof(all), f); all[L] = 0;
+    char *p3 = strstr(all, "event 3"); p3[6] = '9';
+    rewind(f); fwrite(all, 1, L, f); fclose(f);
+    n = tether_chain_verify_file(path, &bad, err, sizeof(err));
+    CHECK(bad == 3 && n == 2, "tamper detected at line %d (%s)", bad, err);
+    unlink(path);
+}
+
+int main(void)
+{
+    test_vmax_physics();
+    test_envelope_cap_and_clamp();
+    test_geometry();
+    test_envelope_geofence();
+    test_vehicle_and_mrm();
+    test_closed_loop_latency_response();
+    test_latency_window();
+    test_anticipation();
+    test_hash_chain();
+    printf("%d passed, %d failed\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}

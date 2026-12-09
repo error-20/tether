@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TETHER Mission Control</title>
+<link rel="stylesheet" href="common.css">
+<style>
+html{font-size:min(.8333vw,1.4815vh)}
+body{overflow:hidden;display:flex;flex-direction:column;height:100vh;background:radial-gradient(90rem 50rem at 30% -20%,#101a2c,var(--bg) 70%)}
+header{height:4.6rem;flex:none;display:flex;align-items:center;gap:2rem;padding:0 1.6rem;border-bottom:1px solid var(--line);background:rgba(8,12,19,.8)}
+.logo{font-size:2rem;font-weight:800;letter-spacing:.3em} .logo i{color:var(--green);font-style:normal}
+.title{color:var(--dim);font-size:1.1rem;letter-spacing:.12em;text-transform:uppercase}
+.reg{border:1px solid #2f4468;background:rgba(40,70,120,.18);color:#bcd1f5;border-radius:999px;padding:.4rem 1.1rem;font-size:1rem;font-weight:600;letter-spacing:.03em}
+.reg b{color:#7fc4ff}
+.sp{flex:1}
+.lights{display:flex;gap:1.6rem;font-size:1.05rem;color:var(--dim)} .lights b{color:var(--txt);font-weight:600}
+#clock{font-family:var(--mono);color:var(--dim);font-size:1.1rem;min-width:6rem;text-align:right}
+main{flex:1;min-height:0;display:grid;grid-template-columns:58fr 31fr 31fr;gap:1rem;padding:1rem}
+.col{display:flex;flex-direction:column;gap:1rem;min-height:0;min-width:0}
+.card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:1rem;padding:1rem 1.2rem;min-height:0;position:relative}
+.card h3{margin:0 0 .6rem;font-size:.85rem;letter-spacing:.2em;color:var(--dim);font-weight:700;text-transform:uppercase;display:flex;justify-content:space-between}
+#mapCard{flex:1;padding:0;overflow:hidden} #map{width:100%;height:100%;display:block}
+#mapBanner{position:absolute;left:1rem;top:1rem;display:flex;gap:.8rem;align-items:center}
+.mode{font-size:2.4rem;font-weight:800;letter-spacing:.14em;padding:.2rem 1.4rem;border-radius:.8rem;color:#04110a;background:#8b93a7}
+.mode.flash{animation:flash .6s infinite}
+.chipx{font-size:1rem;color:#cfd8e8;background:rgba(6,9,15,.7);border:1px solid var(--line);padding:.35rem .8rem;border-radius:.6rem;letter-spacing:.08em}
+#legend{position:absolute;left:1rem;bottom:.9rem;font-size:.9rem;color:var(--dim);background:rgba(6,9,15,.72);padding:.5rem .8rem;border-radius:.6rem;line-height:1.5}
+#legend i{display:inline-block;width:.9rem;height:.9rem;border-radius:.2rem;margin-right:.4rem;vertical-align:-.1rem}
+#pip{position:absolute;right:1rem;bottom:1rem;width:17rem;border:1px solid var(--line);border-radius:.7rem;overflow:hidden;background:#000;display:none}
+#pip canvas{display:block;width:100%;aspect-ratio:16/9} #pip div{position:absolute;left:.4rem;bottom:.3rem;font-size:.75rem;color:#fff;text-shadow:0 0 3px #000}
+#antBadge{position:absolute;left:1rem;top:4.6rem;display:none;font-size:1.25rem;font-weight:800;letter-spacing:.06em;padding:.35rem 1rem;border-radius:.6rem;color:#1a1000;background:var(--amber);box-shadow:0 0 1.2rem rgba(245,158,11,.55);animation:pulse 1.2s infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.7}}
+#covLeg{display:none;margin-top:.3rem} #covLeg i{display:inline-block;width:7rem;height:.7rem;border-radius:.3rem;vertical-align:middle;margin:0 .4rem;background:linear-gradient(90deg,rgba(34,197,94,.8),rgba(245,158,11,.8),rgba(239,68,68,.85))}
+#rep{text-decoration:none;font-size:.95rem;padding:.45rem 1rem;border-radius:.7rem;color:var(--txt)}
+#chartCard{height:16rem;flex:none} #chart{width:100%;height:calc(100% - 1.9rem);display:block}
+.big{font-size:6.2rem;font-weight:800;line-height:1;font-family:var(--mono)} .big small{font-size:1.5rem;color:var(--dim);font-weight:500;margin-left:.4rem}
+.vrow{display:flex;align-items:flex-end;justify-content:space-between}
+.kv{font-size:1.05rem;color:var(--dim);text-align:right;line-height:1.6} .kv b{color:var(--txt);font-family:var(--mono);font-size:1.25rem}
+#vbar{height:1.4rem;border-radius:.7rem;background:#18202f;position:relative;margin:1rem 0 .3rem;overflow:hidden}
+#vred{position:absolute;top:0;bottom:0;right:0;background:repeating-linear-gradient(45deg,rgba(239,68,68,.55) 0 .5rem,rgba(239,68,68,.3) .5rem 1rem)}
+#vfill{position:absolute;left:0;top:0;bottom:0;background:var(--green);border-radius:.7rem 0 0 .7rem;transition:width .08s}
+#vmark{position:absolute;top:-2px;bottom:-2px;width:4px;background:#fbbf24}
+.scale{display:flex;justify-content:space-between;font-size:.85rem;color:var(--dim2)}
+.lat3{display:grid;grid-template-columns:repeat(3,1fr);gap:.6rem;text-align:center}
+.lat3 .n{font-size:2.5rem;font-weight:800;font-family:var(--mono);line-height:1.1} .lat3 .l{font-size:.82rem;letter-spacing:.1em;color:var(--dim)}
+.lat3 .l i{display:inline-block;width:.8rem;height:.25rem;margin-right:.3rem;vertical-align:middle;border-radius:.2rem}
+.sub2{margin-top:.6rem;font-size:.95rem;color:var(--dim);display:flex;justify-content:space-between}
+.db{display:grid;grid-template-columns:4.2rem 1fr 4.4rem;gap:.3rem .7rem;align-items:center;font-size:1.05rem;color:var(--dim);margin-bottom:.35rem}
+.db i{height:1.1rem;background:#18202f;border-radius:.6rem;overflow:hidden;display:block} .db s{display:block;height:100%;background:#4aa3ff;border-radius:.6rem;transition:width .1s}
+.db.lim s{background:var(--amber)} .db em{font-style:normal;text-align:right;color:var(--txt);font-family:var(--mono)}
+.stop{display:flex;gap:1rem;margin-top:.5rem;font-size:.95rem;color:var(--dim)} .stop b{font-family:var(--mono);color:var(--txt)}
+#log{flex:1;overflow:hidden;font-size:.95rem;display:flex;flex-direction:column;gap:.25rem}
+.ev{display:grid;grid-template-columns:5.4rem 1fr 4.6rem;gap:.5rem;padding:.3rem .5rem;border-radius:.4rem;background:rgba(255,255,255,.03);border-left:.3rem solid #4b5875;align-items:baseline}
+.ev .t{font-family:var(--mono);color:var(--dim2);font-size:.82rem} .ev .h{font-family:var(--mono);color:var(--dim2);font-size:.8rem;text-align:right}
+.ev .ty{font-weight:700;letter-spacing:.04em} .ev .d{color:var(--dim);font-size:.85rem;display:block;font-weight:400}
+.ev.red{border-color:var(--red);background:rgba(239,68,68,.1)} .ev.red .ty{color:#ff8a80}
+.ev.amber{border-color:var(--amber)} .ev.amber .ty{color:#fbbf24} .ev.green{border-color:var(--green)} .ev.green .ty{color:#6ee7a0} .ev.blue{border-color:var(--blue)} .ev.blue .ty{color:#7dd3fc}
+#impCard{flex:none}
+#injBanner{display:none;background:var(--amber);color:#201400;font-weight:800;border-radius:.6rem;padding:.4rem .8rem;margin-bottom:.7rem;font-size:1rem;text-align:center;letter-spacing:.04em}
+.sl{display:grid;grid-template-columns:7rem 1fr 6rem;gap:.7rem;align-items:center;margin:.55rem 0;font-size:1rem;color:var(--dim)}
+.sl output{font-family:var(--mono);color:var(--txt);text-align:right}
+input[type=range]{-webkit-appearance:none;appearance:none;height:.7rem;border-radius:.4rem;background:#1b2434;outline:none;width:100%}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:1.7rem;height:1.7rem;border-radius:50%;background:var(--blue);border:3px solid #0a0f18;cursor:pointer}
+input[type=range]::-moz-range-thumb{width:1.5rem;height:1.5rem;border-radius:50%;background:var(--blue);border:3px solid #0a0f18}
+.presets{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.8rem}
+.presets .btn{font-size:.95rem;padding:.55rem .9rem;border-radius:.7rem}
+.btn.p-good{border-color:var(--green)} .btn.p-deg{border-color:var(--amber)} .btn.p-walk{border-color:#fb923c} .btn.p-cut{border-color:var(--red)}
+#walk{font-size:.85rem;color:#fdba74;min-height:1.1em;margin-top:.4rem}
+.sep{height:1px;background:var(--line);margin:.8rem 0}
+</style></head><body>
+<header>
+  <div class="logo">TETHER<i>.</i></div><div class="title">Mission control</div>
+  <div class="reg">StVFernLV profile: <b>80 km/h cap</b> &middot; approved-area geofence</div>
+  <div class="sp"></div>
+  <div class="lights">
+    <span><span class="dot" id="lLink"></span><b>vehicle link</b></span>
+    <span><span class="dot" id="lVid"></span><b>vehicle video</b></span>
+    <span id="lOps">operators: --</span><span id="lCams">cameras: --</span><span id="lRtt">RTT --</span>
+  </div>
+  <a class="btn" id="rep" href="/api/report" target="_blank" rel="noopener">Trip report</a>
+  <div id="clock">--</div>
+</header>
+<main>
+  <div class="col">
+    <div class="card" id="mapCard">
+      <canvas id="map"></canvas>
+      <div id="mapBanner"><div class="mode" id="mMode">--</div><div class="chipx" id="mSrc">SRC --</div><div class="chipx" id="mOp">OP --</div><div class="chipx" id="mFence">FENCE --</div></div>
+      <div id="antBadge"></div>
+      <div id="pip"><canvas id="pipC" width="320" height="180"></canvas><div id="pipL"></div></div>
+      <div id="legend"><i style="background:rgba(239,68,68,.6)"></i>blind distance v&middot;t_lat &nbsp; <i style="background:rgba(245,158,11,.6)"></i>braking v&sup2;/2a &nbsp; <i style="border:2px dashed #fff;background:none"></i>visible free space &nbsp; <i style="background:rgba(34,197,94,.4)"></i>approved area<div id="covLeg">learned connectivity map (vehicle memory): <span>fast</span><i></i><span>slow</span> <span id="covRange"></span></div></div>
+    </div>
+    <div class="card" id="chartCard"><h3><span>Latency (last 30 s)</span><span id="chartLeg" style="letter-spacing:.06em;text-transform:none"></span></h3><canvas id="chart"></canvas></div>
+  </div>
+  <div class="col">
+    <div class="card">
+      <h3><span>Speed vs envelope</span><span id="cvmax"></span></h3>
+      <div class="vrow"><div class="big"><span id="vNow">0</span><small>km/h</small></div>
+        <div class="kv">v_max <b id="vMax">--</b> km/h<br>cap <b>80</b> km/h<br>cmd age <b id="cmdAge">--</b> ms</div></div>
+      <div id="vbar"><div id="vfill"></div><div id="vred"></div><div id="vmark"></div></div>
+      <div class="scale"><span>0</span><span>20</span><span>40</span><span>60</span><span>80 cap</span></div>
+    </div>
+    <div class="card">
+      <h3><span>Latency components</span><span id="latFlag"></span></h3>
+      <div class="lat3">
+        <div><div class="n" id="nG" style="color:#38bdf8">--</div><div class="l"><i style="background:#38bdf8"></i>GLASS-TO-GLASS</div></div>
+        <div><div class="n" id="nU" style="color:#a78bfa">--</div><div class="l"><i style="background:#a78bfa"></i>UPLINK</div></div>
+        <div><div class="n" id="nT">--</div><div class="l"><i style="background:#fff"></i>TOTAL (ENVELOPE)</div></div>
+      </div>
+      <div class="sub2"><span>p95 <b class="mono" id="nP">--</b> ms</span><span>frame age <b class="mono" id="nA">--</b> ms</span><span>used <b class="mono" id="nUsed" style="color:#fbbf24">--</b> ms</span><span>limit <b class="mono">600</b> ms &rarr; MRM</span></div>
+    </div>
+    <div class="card">
+      <h3><span>Free space (d_free)</span><b class="mono" style="color:#fff;font-size:1.4rem;letter-spacing:0" id="dFree">--</b></h3>
+      <div class="db" id="dbCam"><span>camera</span><i><s></s></i><em>--</em></div>
+      <div class="db" id="dbObs"><span>obstacle</span><i><s></s></i><em>--</em></div>
+      <div class="db" id="dbFence"><span>fence</span><i><s></s></i><em>--</em></div>
+      <div class="stop"><span>blind <b id="sBlind">--</b> m</span><span>+ braking <b id="sBrake">--</b> m</span><span>= stop <b id="sTot">--</b> m</span></div>
+    </div>
+    <div class="card" style="flex:1" id="mrmCard">
+      <h3><span>Vehicle state</span></h3>
+      <div style="font-size:1.1rem;line-height:1.9;color:var(--dim)">
+        Armed <b id="stArm" style="color:#fff">--</b> &nbsp; Hazard <b id="stHaz" style="color:#fff">--</b> &nbsp; Clamp <b id="stClamp" style="color:#fff">--</b><br>
+        MRM reason <b id="stMrm" style="color:#ff8a80">--</b><br>
+        Position <b class="mono" id="stPos" style="color:#fff">--</b>
+      </div>
+    </div>
+  </div>
+  <div class="col">
+    <div class="card" id="impCard">
+      <h3><span>Impairment test panel</span><span style="color:var(--amber);letter-spacing:.08em">INJECTED</span></h3>
+      <div id="injBanner"></div>
+      <div class="sl"><span>Delay</span><input type="range" id="sDelay" min="0" max="1500" step="10" value="0"><output id="oDelay">0 ms</output></div>
+      <div class="sl"><span>Jitter</span><input type="range" id="sJit" min="0" max="500" step="5" value="0"><output id="oJit">0 ms</output></div>
+      <div class="sl"><span>Loss</span><input type="range" id="sLoss" min="0" max="100" step="1" value="0"><output id="oLoss">0 %</output></div>
+      <div class="presets">
+        <button class="btn p-good" data-p="good">Wi-Fi good</button><button class="btn p-deg" data-p="deg">Degraded</button>
+        <button class="btn p-walk" data-p="walk">Walking away</button><button class="btn p-cut" data-p="cut">Link cut</button>
+      </div>
+      <div id="walk"></div>
+      <div class="sep"></div>
+      <div class="sl"><span>Camera range</span><input type="range" id="sCam" min="10" max="100" step="5" value="40"><output id="oCam">40 m</output></div>
+      <div style="font-size:.82rem;color:var(--dim2)">Delay/jitter/loss are real: applied to camera frames toward operators and to operator commands toward the vehicle. Camera range is injected into the vehicle (fog test).</div>
+      <div class="presets" style="margin-top:8px">
+        <button class="btn p-cut" id="bMrm" title="INJECT mrm 1: operator-requested minimal risk maneuver">Emergency MRM</button>
+        <button class="btn" id="bReset" title="INJECT reset 1: back to the start position (only at standstill)">Reset vehicle</button>
+      </div>
+    </div>
+    <div class="card" style="flex:1;display:flex;flex-direction:column">
+      <h3><span>Recorder events</span><span id="evCount" class="mono" style="letter-spacing:0">0</span></h3>
+      <div id="log"></div>
+    </div>
+  </div>
+</main>
+<script src="common.js"></script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+let tel = null, map = null, status = null, cov = null;
+const hist = [], trail = [];
+let evN = 0;
+
+// ---- canvases
+function fit(c) { const r = c.getBoundingClientRect(), d = Math.min(window.devicePixelRatio || 1, 2); const w = Math.round(r.width * d), h = Math.round(r.height * d); if (c.width !== w || c.height !== h) { c.width = w; c.height = h; } }
+const mapC = $('map'), mctx = mapC.getContext('2d'), chC = $('chart'), cctx = chC.getContext('2d');
+
+// ---- connection
+const conn = T.connect({ role: 'mission', id: 'tv', subscribeVideo: true, onBinary: onFrame, on: {
+  tel: m => {
+    tel = m; const L = m.lat || {};
+    hist.push({ t: performance.now(), g: L.g2g, u: L.up, tot: L.total, used: L.used, ant: L.ant });
+    if (hist.length > 700) hist.shift();
+    const last = trail[trail.length - 1];
+    if (!last || Math.hypot(m.x - last[0], m.y - last[1]) > 0.8) { trail.push([m.x, m.y]); if (trail.length > 500) trail.shift(); }
+  },
+  map: m => { map = m; }, cov: m => { cov = m; }, status: s => { status = s; syncImpair(s.impair); },
+  evt: addEvent } });
+
+// ---- camera PiP
+let pipBusy = false;
+function onFrame(ab) {
+  if (pipBusy) return; pipBusy = true;
+  let f; try { f = T.parseFrame(ab); } catch (e) { pipBusy = false; return; }
+  if (!f) { pipBusy = false; return; }
+  createImageBitmap(f.blob).then(b => { const c = $('pipC'); c.getContext('2d').drawImage(b, 0, 0, c.width, c.height); b.close && b.close(); $('pip').style.display = 'block'; $('pipL').textContent = 'CAMERA ' + f.header.cam; pipLast = performance.now(); })
+    .catch(() => { }).finally(() => { pipBusy = false; });
+}
+let pipLast = 0;
+
+// ---- events
+const EVCLS = { MRM_REQUEST: 'red', MRM_START: 'red', MRM_ESCALATED: 'red', MRM_COMPLETE: 'red', SAFE_STOP: 'red', MRM_RELEASED: 'green', OPERATOR_ARM: 'green', ENVELOPE_START: 'green', RECORDER_START: 'green', ARM_REJECTED: 'amber', HANDOVER_REJECTED: 'amber', ENVELOPE_INTERVENTION: 'amber', ENVELOPE_RELEASE: 'green', HANDOVER: 'blue', VEHICLE_RESET: 'blue', OPERATOR_DISARM: 'blue', CONFIG: 'blue' };
+function addEvent(e) {
+  const d = document.createElement('div'); d.className = 'ev ' + (EVCLS[e.etype] || '');
+  d.innerHTML = '<span class="t"></span><span class="ty"></span><span class="h"></span>';
+  d.children[0].textContent = T.hhmmss(e.t || 0);
+  d.children[1].textContent = e.etype;
+  if (e.detail) { const s = document.createElement('span'); s.className = 'd'; s.textContent = e.detail; d.children[1].appendChild(s); }
+  d.children[2].textContent = '#' + T.hash(e.hash);
+  const log = $('log'); log.insertBefore(d, log.firstChild);
+  while (log.children.length > 40) log.removeChild(log.lastChild);
+  $('evCount').textContent = ++evN;
+}
+
+// ---- impairment panel
+let dragging = 0, walkTimer = null;
+const sD = $('sDelay'), sJ = $('sJit'), sL = $('sLoss'), sC = $('sCam');
+function labels() { $('oDelay').textContent = sD.value + ' ms'; $('oJit').textContent = sJ.value + ' ms'; $('oLoss').textContent = sL.value + ' %'; $('oCam').textContent = sC.value + ' m'; }
+function pushImpair() { conn.send({ type: 'impair', delay_ms: +sD.value, jitter_ms: +sJ.value, loss_pct: +sL.value }); }
+function stopWalk() { if (walkTimer) { clearInterval(walkTimer); walkTimer = null; $('walk').textContent = ''; } }
+for (const s of [sD, sJ, sL]) {
+  s.addEventListener('input', () => { stopWalk(); dragging = performance.now(); labels(); pushImpair(); });
+}
+sC.addEventListener('input', () => { labels(); dragging = performance.now(); });
+sC.addEventListener('change', () => conn.send({ type: 'inject', key: 'cam_range', value: sC.value }));
+$('bMrm').onclick = () => conn.send({ type: 'inject', key: 'mrm', value: '1' });
+$('bReset').onclick = () => conn.send({ type: 'inject', key: 'reset', value: '1' });
+function setImpair(d, j, l) { sD.value = d; sJ.value = j; sL.value = l; labels(); pushImpair(); }
+function syncImpair(im) {
+  if (!im) return;
+  const b = $('injBanner'), on = im.delay_ms > 0 || im.jitter_ms > 0 || im.loss_pct > 0;
+  b.style.display = on ? 'block' : 'none';
+  if (on) b.textContent = im.loss_pct >= 100 ? 'INJECTED: LINK CUT (100% loss)' : `INJECTED IMPAIRMENT ACTIVE: +${Math.round(im.delay_ms)} ms  ±${Math.round(im.jitter_ms)} ms  ${im.loss_pct}% loss`;
+  if (performance.now() - dragging > 1500 && !walkTimer) { sD.value = im.delay_ms; sJ.value = im.jitter_ms; sL.value = im.loss_pct; labels(); }
+}
+document.querySelectorAll('.presets .btn').forEach(b => b.onclick = () => {
+  stopWalk(); const p = b.dataset.p;
+  if (p === 'good') setImpair(20, 5, 0);
+  else if (p === 'deg') setImpair(220, 90, 3);
+  else if (p === 'cut') setImpair(0, 0, 100);
+  else if (p === 'walk') {
+    const DUR = 16000, t0 = performance.now();
+    walkTimer = setInterval(() => {
+      const k = Math.min(1, (performance.now() - t0) / DUR), e = k * k;
+      setImpair(Math.round(20 + 520 * e), Math.round(5 + 140 * e), +(12 * e * e).toFixed(1));
+      $('walk').textContent = `Walking away from the router... ${Math.round(k * 100)}%`;
+      if (k >= 1) { clearInterval(walkTimer); walkTimer = null; $('walk').textContent = 'Walked away: holding at worst case. Press "Wi-Fi good" to return.'; }
+    }, 200);
+  }
+});
+labels();
+
+// ---- drawing
+function drawChart() {
+  fit(chC); const W = chC.width, H = chC.height, c = cctx, d = H / 150;
+  c.clearRect(0, 0, W, H);
+  const padL = 46 * d / 1.4, padB = 18 * d / 1.4, pw = W - padL - 8, ph = H - padB - 6, MAXY = 800, win = 30000, now = performance.now();
+  const X = t => padL + pw * (1 - (now - t) / win), Y = v => 6 + ph * (1 - Math.min(v, MAXY) / MAXY);
+  c.font = (11 * d / 1.4) + 'px system-ui'; c.textBaseline = 'middle';
+  c.fillStyle = 'rgba(245,158,11,0.07)'; c.fillRect(padL, Y(600), pw, Y(450) - Y(600));
+  c.fillStyle = 'rgba(239,68,68,0.10)'; c.fillRect(padL, Y(800), pw, Y(600) - Y(800));
+  for (let v = 0; v <= 800; v += 200) { c.strokeStyle = 'rgba(120,140,180,.14)'; c.lineWidth = 1; c.beginPath(); c.moveTo(padL, Y(v)); c.lineTo(padL + pw, Y(v)); c.stroke(); c.fillStyle = '#6b7690'; c.textAlign = 'right'; c.fillText(v, padL - 6, Y(v)); }
+  c.textAlign = 'center'; c.fillStyle = '#6b7690';
+  for (let s = 0; s <= 30; s += 10) c.fillText(s === 0 ? 'now' : '-' + s + 's', X(now - s * 1000), H - padB / 2 + 2);
+  // threshold
+  c.setLineDash([8, 6]); c.strokeStyle = '#ef4444'; c.lineWidth = 2; c.beginPath(); c.moveTo(padL, Y(600)); c.lineTo(padL + pw, Y(600)); c.stroke(); c.setLineDash([]);
+  c.fillStyle = '#ff8a80'; c.textAlign = 'left'; c.fillText('600 ms MRM threshold', padL + 6, Y(600) - 9 * d / 1.4);
+  const pts = hist.filter(h => now - h.t < win);
+  // anticipation band: time spans where the envelope anticipated (trend or coverage)
+  for (let i = 1; i < pts.length; i++) { const a = pts[i].ant; if (!a) continue; c.fillStyle = a === 'coverage' ? 'rgba(245,158,11,.16)' : 'rgba(56,189,248,.13)'; c.fillRect(X(pts[i - 1].t), 6, Math.max(1, X(pts[i].t) - X(pts[i - 1].t)), ph); }
+  if (pts.length > 1) {
+    c.beginPath(); pts.forEach((h, i) => { const x = X(h.t), y = Y(h.tot || 0); i ? c.lineTo(x, y) : c.moveTo(x, y); });
+    c.lineTo(X(pts[pts.length - 1].t), Y(0)); c.lineTo(X(pts[0].t), Y(0)); c.closePath();
+    const g = c.createLinearGradient(0, Y(800), 0, Y(0)); g.addColorStop(0, 'rgba(255,255,255,.22)'); g.addColorStop(1, 'rgba(255,255,255,0)'); c.fillStyle = g; c.fill();
+    const line = (k, col, w) => { c.beginPath(); pts.forEach((h, i) => { const x = X(h.t), y = Y(h[k] || 0); i ? c.lineTo(x, y) : c.moveTo(x, y); }); c.strokeStyle = col; c.lineWidth = w; c.lineJoin = 'round'; c.stroke(); };
+    line('g', '#38bdf8', 2 * d / 1.4); line('u', '#a78bfa', 2 * d / 1.4); line('tot', '#ffffff', 3 * d / 1.4);
+    c.setLineDash([6, 4]); line('used', '#fbbf24', 2 * d / 1.4); c.setLineDash([]);
+  }
+  const im = status && status.impair;
+  $('chartLeg').innerHTML = '<span style="color:#38bdf8">&#9632; g2g</span> &nbsp;<span style="color:#a78bfa">&#9632; uplink</span> &nbsp;<span style="color:#fff">&#9632; total</span> &nbsp;<span style="color:#fbbf24">&#9548; used by envelope</span>' + ((im && (im.delay_ms || im.jitter_ms || im.loss_pct)) ? ' &nbsp;<span style="color:#fbbf24">injected +' + Math.round(im.delay_ms) + ' ms</span>' : '');
+}
+// learned connectivity heatmap (COV), drawn inside the map transform
+function covColor(ms) { const k = T.clamp((ms - 150) / 450, 0, 1); const hue = 135 - 135 * k; return `hsla(${hue.toFixed(0)},85%,50%,.42)`; }
+function drawCov(ctx, S, sc) {
+  const lg = $('covLeg'); if (!cov || !Array.isArray(cov.v)) { lg.style.display = 'none'; return; }
+  let n = 0, lo = 1e9, hi = 0;
+  for (let iy = 0; iy < cov.h; iy++) for (let ix = 0; ix < cov.w; ix++) {
+    const v = cov.v[iy * cov.w + ix]; if (!(v > 0)) continue; n++; lo = Math.min(lo, v); hi = Math.max(hi, v);
+    const a = S(cov.x0 + ix * cov.cell, cov.y0 + (iy + 1) * cov.cell), cs = cov.cell * sc;
+    ctx.fillStyle = covColor(v); ctx.fillRect(a[0], a[1], cs + .5, cs + .5);
+  }
+  lg.style.display = n ? 'block' : 'none'; if (n) $('covRange').textContent = Math.round(lo) + '-' + Math.round(hi) + ' ms, ' + n + ' cells';
+}
+function bar(id, v, lim, max) { const el = $(id); el.querySelector('s').style.width = T.clamp((v || 0) / max * 100, 0, 100) + '%'; el.querySelector('em').textContent = v == null ? '--' : Math.round(v) + ' m'; el.classList.toggle('lim', !!lim); }
+function update() {
+  const now = performance.now();
+  $('clock').textContent = new Date().toLocaleTimeString();
+  const st = status;
+  if (st) {
+    $('lLink').className = 'dot ' + (st.link_up ? 'on' : 'off'); $('lVid').className = 'dot ' + (st.video_up ? 'on' : 'off');
+    $('lOps').textContent = 'operators: ' + (st.operators.length ? st.operators.map(o => o.id).join(', ') : 'none');
+    $('lCams').textContent = 'cameras: ' + (st.cameras.length ? st.cameras.map(c => c.id + ' ' + c.fps + 'fps ' + c.kbps + 'kbps').join(', ') : 'none');
+    $('lRtt').textContent = 'RTT ' + (st.rtt_ms == null ? '--' : Math.round(st.rtt_ms) + ' ms');
+  }
+  if (!conn.open) { $('lLink').className = 'dot'; $('lVid').className = 'dot'; $('lCams').textContent = 'STATION OFFLINE'; }
+  if (pipLast && now - pipLast > 2000) $('pip').style.display = 'none';
+  fit(mapC);
+  const live = tel && now - conn.telAt < 1500;
+  T.drawMap(mctx, mapC.width, mapC.height, tel, map, { trail, pad: 60 * (mapC.width / 900), cone: true, layer: drawCov });
+  drawChart();
+  if (!tel) return;
+  const L = tel.lat || {}, mi = T.modeInfo(tel.mode);
+  const mm = $('mMode'); mm.textContent = mi.label; mm.style.background = mi.color; mm.style.color = (tel.mode === 'MRM' || tel.mode === 'SAFE_STOP') ? '#fff' : (tel.mode === 'DISARMED' ? '#0a0f18' : '#04110a'); mm.classList.toggle('flash', tel.mode === 'MRM');
+  $('mSrc').textContent = 'SRC ' + (tel.src || '--'); $('mOp').textContent = 'OP ' + (tel.op || 'none');
+  const fe = $('mFence'); fe.textContent = tel.in_fence ? 'INSIDE GEOFENCE' : 'OUTSIDE GEOFENCE'; fe.style.color = tel.in_fence ? '#6ee7a0' : '#ff8a80';
+  const kv = T.kmh(tel.v), km = T.kmh(tel.v_max);
+  $('vNow').textContent = Math.round(kv); $('vMax').textContent = km.toFixed(0);
+  $('cmdAge').textContent = tel.cmd_age; $('vfill').style.width = T.clamp(kv / 80 * 100, 0, 100) + '%'; $('vfill').style.background = mi.color;
+  $('vmark').style.left = T.clamp(km / 80 * 100, 0, 100) + '%'; $('vred').style.width = (100 - T.clamp(km / 80 * 100, 0, 100)) + '%';
+  $('nG').textContent = L.g2g == null ? '--' : Math.round(L.g2g); $('nU').textContent = L.up == null ? '--' : Math.round(L.up);
+  const nT = $('nT'); nT.textContent = L.total == null ? '--' : Math.round(L.total); nT.style.color = L.total > 550 ? '#ff6b5e' : L.total > 450 ? '#fbbf24' : '#fff';
+  $('nUsed').textContent = L.used == null ? '--' : Math.round(L.used); $('nP').textContent = L.p95 == null ? '--' : Math.round(L.p95); $('nA').textContent = L.age == null ? '--' : Math.round(L.age);
+  $('latFlag').innerHTML = L.stale ? '<span style="color:#ff8a80">VIDEO STALE</span>' : '';
+  const ab = $('antBadge');
+  if (L.ant) { ab.style.display = 'block'; ab.textContent = L.ant === 'coverage' ? 'ANTICIPATING: coverage dead zone ahead (+' + Math.max(0, Math.round((L.used || 0) - (L.total || 0))) + ' ms)' : 'ANTICIPATING: latency rising'; } else ab.style.display = 'none';
+  const m = Math.min(tel.d_cam, tel.d_obs, tel.d_fence);
+  $('dFree').textContent = Math.round(tel.d_free) + ' m';
+  bar('dbCam', tel.d_cam, tel.d_cam === m, 100); bar('dbObs', tel.d_obs, tel.d_obs === m, 100); bar('dbFence', tel.d_fence, tel.d_fence === m, 100);
+  const sd = T.stopDist(tel); $('sBlind').textContent = sd.blind.toFixed(1); $('sBrake').textContent = sd.brake.toFixed(1); $('sTot').textContent = sd.total.toFixed(1);
+  $('stArm').textContent = tel.armed ? 'YES' : 'no'; $('stHaz').textContent = tel.hazard ? 'ON' : 'off'; $('stClamp').textContent = tel.clamp ? 'ACTIVE' : 'off';
+  $('stMrm').textContent = tel.mrm_reason || '--'; $('stPos').textContent = `x ${tel.x.toFixed(1)}  y ${tel.y.toFixed(1)}  hdg ${(tel.hdg * 180 / Math.PI).toFixed(0)}°`;
+}
+setInterval(update, 50);
+</script></body></html>

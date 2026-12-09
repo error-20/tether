@@ -1,0 +1,252 @@
+#!/usr/bin/env node
+'use strict';
+/*
+ * Mock of the QNX vehicle side (tether-link + tether-video), UDP protocol per docs/PROTOCOL.md.
+ * Only for testing the station without QNX.   node tools/mock-vehicle.js [--host 127.0.0.1] [--link 47000] [--video 47001]
+ */
+const dgram = require('dgram');
+const crypto = require('crypto');
+function arg(n, d) { const a = process.argv.slice(2); const i = a.indexOf('--' + n); return i >= 0 ? a[i + 1] : d; }
+const HOST = arg('host', '127.0.0.1'), LINK = +arg('link', 47000), VIDEO = +arg('video', 47001);
+const quiet = process.argv.includes('--quiet');
+
+const A_BRAKE = 6 * 0.7, V_CAP = 80 / 3.6, WHEEL = 2.7, MARGIN = 2.0;
+const T0 = Date.now(), vnow = () => Date.now() - T0;
+
+// ---- world
+function roundedRect(w, h, r, step) {
+  const pts = [], hx = w / 2, hy = h / 2;
+  const arc = (cx, cy, a0) => { for (let a = 0; a <= 90; a += 10) { const t = (a0 + a) * Math.PI / 180; pts.push([cx + r * Math.cos(t), cy + r * Math.sin(t)]); } };
+  // start at bottom middle, heading +x (counter-clockwise)
+  pts.push([0, -hy]);
+  arc(hx - r, -hy + r, -90); arc(hx - r, hy - r, 0); arc(-hx + r, hy - r, 90); arc(-hx + r, -hy + r, 180);
+  pts.push([0, -hy]);
+  pts.pop();
+  return pts.map(p => [+p[0].toFixed(2), +p[1].toFixed(2)]);
+}
+const MAP = {
+  road: roundedRect(300, 160, 30), road_width: 7.0, closed: true,
+  fence: [[-100, -95], [175, -95], [190, -60], [190, 60], [175, 95], [-100, 95], [-125, 0]],
+  obstacles: [
+    { x: 60, y: -78, r: 1.5, label: 'parked car' },
+    { x: 153.5, y: 20, r: 0.6, label: 'pedestrian' },
+    { x: -20, y: 82, r: 2.0, label: 'delivery van' },
+  ],
+  start: { x: 0, y: -80, hdg: 0 },
+};
+
+// ---- state
+const S = {
+  x: MAP.start.x, y: MAP.start.y, hdg: 0, v: 0, a: 0, steer: 0, mode: 'DISARMED', src: 'OPERATOR', hazard: false,
+  armed: false, op: '', mrm_reason: '', clamp: false, seq: 0,
+  cmd: { thr: 0, brk: 0, st: 0, seq: -1, t: 0, opd: 0 }, cmdSeen: false,
+  g2g: 150, g2gList: [], lastG2g: 0, haveG2g: false, up: 40, rtt: 0, camRange: 60,
+  lastPongT: 0,
+};
+let lastLinkPkt = 0;
+
+function pointInPoly(px, py, poly) {
+  let ins = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i], [xj, yj] = poly[j];
+    if ((yi > py) !== (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi) ins = !ins;
+  }
+  return ins;
+}
+function rayPoly(px, py, dx, dy, poly, maxd) {
+  let best = maxd;
+  for (let i = 0; i < poly.length; i++) {
+    const [x1, y1] = poly[i], [x2, y2] = poly[(i + 1) % poly.length];
+    const ex = x2 - x1, ey = y2 - y1, den = dx * ey - dy * ex;
+    if (Math.abs(den) < 1e-9) continue;
+    const t = ((x1 - px) * ey - (y1 - py) * ex) / den, u = ((x1 - px) * dy - (y1 - py) * dx) / den;
+    if (t > 0 && u >= 0 && u <= 1 && t < best) best = t;
+  }
+  return best;
+}
+function obsDist() {
+  const dx = Math.cos(S.hdg), dy = Math.sin(S.hdg);
+  let best = 80;
+  for (const o of MAP.obstacles) {
+    const rx = o.x - S.x, ry = o.y - S.y, t = rx * dx + ry * dy, lat = Math.abs(-rx * dy + ry * dx);
+    if (t > 0 && lat < o.r + 1.4) best = Math.min(best, Math.max(0, t - o.r));
+  }
+  return best;
+}
+
+// ---- sockets
+const link = dgram.createSocket('udp4'), video = dgram.createSocket('udp4');
+const tx = (s, port, str) => s.send(str, port, HOST, () => { });
+const txl = str => tx(link, LINK, str);
+let evSeq = 0, prevHash = '0';
+function evt(type, detail) {
+  const o = { seq: ++evSeq, t: vnow(), type, detail: detail || '' };
+  o.hash = crypto.createHash('sha256').update(prevHash + JSON.stringify(o)).digest('hex').slice(0, 12);
+  prevHash = o.hash;
+  txl('EVT ' + JSON.stringify(o));
+  if (!quiet) console.log('EVT', type, detail || '');
+}
+
+link.on('message', msg => {
+  lastLinkPkt = Date.now();
+  const p = msg.toString().trim().split(' ');
+  switch (p[0]) {
+    case 'PONG': { const rtt = vnow() - (+p[2]); if (rtt >= 0 && rtt < 5000) S.rtt = S.rtt ? S.rtt * 0.8 + rtt * 0.2 : rtt; break; }
+    case 'CMD': {
+      const seq = +p[1];
+      if (seq <= S.cmd.seq && S.cmd.seq - seq < 1000) break; // old / reordered
+      S.cmd = { seq, thr: +p[2], brk: +p[3], st: +p[4], t: Date.now(), opd: +p[5] };
+      S.cmdSeen = true; S.cmdT = Date.now();
+      S.op = p[6] || S.op;
+      S.up = S.up * 0.9 + (S.cmd.opd + S.rtt / 2) * 0.1;
+      break;
+    }
+    case 'ARM': tryArm(p[1] || 'op'); break;
+    case 'HANDOVER': S.op = p[2]; evt('HANDOVER', `${p[1]} -> ${p[2]}`); break;
+    case 'INJECT':
+      if (p[1] === 'cam_range') { S.camRange = Math.max(0, +p[2] || 60); evt('INJECT', 'cam_range ' + S.camRange); }
+      else if (p[1] === 'reset' && S.v < 0.1 && S.mode !== 'MRM') {   // same rule as the QNX envelope
+        Object.assign(S, { x: MAP.start.x, y: MAP.start.y, hdg: MAP.start.hdg || 0, v: 0, a: 0, steer: 0,
+          armed: false, op: '', mode: 'DISARMED', mrm_reason: '', hazard: false });
+        evt('VEHICLE_RESET', 'vehicle at standstill, disarmed');
+      }
+      break;
+  }
+});
+video.on('message', () => { });
+link.on('error', () => { }); video.on('error', () => { });
+
+function tryArm(id) {
+  const healthy = (Date.now() - (S.cmdT || 0)) < 300 && S.total < 600;
+  if (S.v < 0.5 && healthy) {
+    S.armed = true; S.op = id; S.mode = 'NORMAL'; S.hazard = false; S.mrm_reason = '';
+    evt('ARM_ACCEPTED', 'operator ' + id);
+  } else evt('ARM_REJECTED', `v=${S.v.toFixed(1)} healthy=${healthy}`);
+}
+
+// G2G arrives on the *video* socket's peer: station sends it to our video socket address
+video.on('message', msg => {
+  const p = msg.toString().trim().split(' ');
+  if (p[0] !== 'G2G') return;
+  const g = +p[2];
+  if (!(g >= 0)) return;
+  S.g2g = g; S.lastG2g = Date.now(); S.haveG2g = true;
+  S.g2gList.push(g); if (S.g2gList.length > 40) S.g2gList.shift();
+});
+
+setInterval(() => txl('HELLO link 1'), 1000);
+setInterval(() => tx(video, VIDEO, 'HELLO video 1'), 500);
+let pingSeq = 0;
+setInterval(() => txl(`PING ${++pingSeq} ${vnow()}`), 100);
+setInterval(() => txl('MAP ' + JSON.stringify(MAP)), 5000);
+setTimeout(() => txl('MAP ' + JSON.stringify(MAP)), 200);
+setTimeout(() => evt('BOOT', 'mock vehicle online'), 400);
+
+// ---- v2 anticipation: learned connectivity grid + trend
+const COV = { cell: 10, x0: -200, y0: -120, w: 40, h: 24 };
+COV.v = new Array(COV.w * COV.h).fill(0);
+const ZONE = { x: 140, y: 0, r: 28, extra: 320 }; // synthetic dead zone on the right-hand straight
+const cellIdx = (x, y) => { const ix = Math.floor((x - COV.x0) / COV.cell), iy = Math.floor((y - COV.y0) / COV.cell); return (ix < 0 || iy < 0 || ix >= COV.w || iy >= COV.h) ? -1 : iy * COV.w + ix; };
+const totHist = [];
+function anticipate(now) {
+  totHist.push([now, S.total]); while (totHist.length && now - totHist[0][0] > 1000) totHist.shift();
+  const a = totHist[0], dtS = (now - a[0]) / 1000;
+  S.trend = dtS > 0.3 ? (S.total - a[1]) / dtS : 0;
+  S.pred = Math.max(S.total, S.total + S.trend * 0.5);
+  const ci = cellIdx(S.x + Math.cos(S.hdg) * S.v * 2, S.y + Math.sin(S.hdg) * S.v * 2);
+  S.ahead = ci >= 0 ? COV.v[ci] : 0;
+  S.used = Math.min(Math.max(S.total, S.pred, S.ahead), S.total + 400);
+  S.ant = (S.ahead > S.total + 30 && S.used >= S.ahead - 0.5) ? 'coverage' : (S.pred > S.total + 30 ? 'trend' : '');
+  const here = cellIdx(S.x, S.y);
+  if (here >= 0) COV.v[here] = COV.v[here] ? Math.round(COV.v[here] * 0.7 + S.total * 0.3) : Math.round(S.total);
+}
+setInterval(() => txl('COV ' + JSON.stringify(COV)), 2000);
+
+// ---- latency + envelope
+function p95(a) { if (!a.length) return 0; const s = a.slice().sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(0.95 * s.length))]; }
+S.total = 190;
+let fenceBreached = false, colliding = false;
+
+function step(dt) {
+  const now = Date.now();
+  const p = p95(S.g2gList), gAge = S.lastG2g ? now - S.lastG2g : 0;
+  const stale = S.haveG2g && gAge > 1500;
+  const g2g = S.haveG2g ? (S.g2gList.length ? p : S.g2g) : 150;
+  S.total = stale ? Math.max(700, g2g + S.up) : g2g + S.up;
+  if (Math.hypot(S.x - ZONE.x, S.y - ZONE.y) < ZONE.r) S.total += ZONE.extra;
+  anticipate(now);
+  const cmdAge = S.cmdT ? now - S.cmdT : 99999;
+
+  const dx = Math.cos(S.hdg), dy = Math.sin(S.hdg);
+  const inFence = pointInPoly(S.x, S.y, MAP.fence);
+  const dFence = inFence ? rayPoly(S.x, S.y, dx, dy, MAP.fence, 200) : 0;
+  const dObs = obsDist(), dCam = S.camRange;
+  const dFree = Math.min(dCam, dObs, dFence);
+  const tl = S.used / 1000;
+  const d = Math.max(0, dFree - MARGIN);
+  let vmax = Math.min(V_CAP, Math.max(0, A_BRAKE * (-tl + Math.sqrt(tl * tl + 2 * d / A_BRAKE))));
+  if (dFree > 1.2 && S.total < 600) vmax = Math.max(vmax, 1.0); // creep speed so the operator can steer around a blocker
+
+  // MRM triggers
+  if (S.armed && S.mode !== 'MRM') {
+    if (cmdAge > 300) startMrm(`cmd stale ${cmdAge} ms > 300 ms`);
+    else if (S.total > 600) startMrm(`latency ${Math.round(S.total)} ms > 600 ms`);
+    else if (!inFence && !fenceBreached) { fenceBreached = true; startMrm('geofence breach'); }
+  }
+  if (inFence) fenceBreached = false;
+
+  let thr = 0, brk = 0, st = 0, src = 'OPERATOR', clamp = false;
+  if (S.mode === 'MRM') {
+    brk = 0.45; src = 'MRM'; st = 0;
+    if (S.v < 0.05) { S.v = 0; S.mode = 'SAFE_STOP'; S.src = 'MRM'; S.armed = false; evt('SAFE_STOP', 'vehicle stopped, awaiting ARM'); }
+  } else if (S.armed) {
+    thr = S.cmd.thr; brk = S.cmd.brk; st = S.cmd.st;
+    if (S.v > vmax - 0.15 && thr > 0) { thr = 0; clamp = true; src = 'ENVELOPE'; }
+    if (S.v > vmax + 0.05) { brk = Math.max(brk, Math.min(1, (S.v - vmax) / 1.5 + 0.1)); clamp = true; src = 'ENVELOPE'; }
+  } else { brk = S.mode === 'SAFE_STOP' ? 0.6 : 0.3; }
+  if (S.mode === 'SAFE_STOP') { src = 'MRM'; }
+
+  // kinematics
+  let a = thr * 3.0 - brk * 8.0;
+  if (S.v > 0) a -= 0.25 + 0.015 * S.v * S.v / 4;
+  S.a = a;
+  S.v = Math.max(0, S.v + a * dt);
+  const delta = -st * 0.5 / (1 + S.v / 8); // steer: -1 = left (counter-clockwise, +hdg)
+  S.hdg += S.v / WHEEL * Math.tan(delta) * dt;
+  S.x += Math.cos(S.hdg) * S.v * dt; S.y += Math.sin(S.hdg) * S.v * dt;
+  S.steer = st;
+
+  // collision check
+  let hit = null;
+  for (const o of MAP.obstacles) if (Math.hypot(o.x - S.x, o.y - S.y) < o.r + 1.0) hit = o;
+  if (hit && !colliding) { colliding = true; evt('COLLISION', hit.label); S.v = 0; if (S.armed && S.mode !== 'MRM') startMrm('collision'); }
+  if (!hit) colliding = false;
+
+  if (S.mode === 'NORMAL' || S.mode === 'LIMITED') S.mode = vmax < V_CAP - 1.0 ? 'LIMITED' : 'NORMAL';
+  if (S.mode === 'NORMAL' || S.mode === 'LIMITED') S.src = src;
+  S.vmax = vmax; S.clamp = clamp; S.cmdAge = cmdAge;
+  S.dFree = dFree; S.dCam = dCam; S.dObs = dObs; S.dFence = dFence; S.inFence = inFence; S.gAge = gAge; S.stale = stale; S.p95 = p;
+  if (clamp && !S.clampLogged) { S.clampLogged = true; evt('ENVELOPE_INTERVENTION', `operator demand limited: v=${(S.v * 3.6).toFixed(1)} km/h v_max=${(vmax * 3.6).toFixed(1)} km/h | lat ${Math.round(S.used)} ms | free ${dFree.toFixed(0)} m`); }
+  if (!clamp && S.clampLogged) { S.clampLogged = false; evt('ENVELOPE_RELEASE', 'operator demand within envelope'); }
+}
+function startMrm(reason) {
+  S.mode = 'MRM'; S.src = 'MRM'; S.hazard = true; S.mrm_reason = reason;
+  evt('MRM_START', reason);
+}
+function tel() {
+  const r = x => +x.toFixed(2);
+  const o = {
+    t: vnow(), x: r(S.x), y: r(S.y), hdg: +S.hdg.toFixed(4), v: r(S.v), a: r(S.a), steer: r(S.steer),
+    v_max: r(S.vmax || 0), v_cap: +V_CAP.toFixed(2), mode: S.mode, src: S.mode === 'MRM' || S.mode === 'SAFE_STOP' ? 'MRM' : S.src, hazard: S.mode === 'MRM' || S.mode === 'SAFE_STOP',
+    lat: { g2g: Math.round(S.g2g), up: Math.round(S.up), total: Math.round(S.total), p95: Math.round(S.p95 || S.g2g), age: Math.round(S.gAge || 0), stale: !!S.stale, rtt: Math.round(S.rtt), trend: Math.round(S.trend || 0), pred: Math.round(S.pred || S.total), ahead: Math.round(S.ahead || 0), used: Math.round(S.used || S.total), ant: S.ant || '' },
+    cov_n: COV.v.filter(x => x > 0).length,
+    d_free: r(S.dFree), d_cam: r(S.dCam), d_obs: r(S.dObs), d_fence: r(S.dFence),
+    clamp: !!S.clamp, in_fence: !!S.inFence, op: S.op, cmd_age: Math.min(99999, Math.round(S.cmdAge || 0)), armed: S.armed,
+    mrm_reason: S.mode === 'MRM' ? S.mrm_reason : '', seq: ++S.seq,
+  };
+  txl('TEL ' + JSON.stringify(o));
+}
+let last = Date.now();
+setInterval(() => { const n = Date.now(), dt = Math.min(0.1, (n - last) / 1000); last = n; step(dt); }, 20);
+setInterval(tel, 50);
+console.log(`mock vehicle -> ${HOST} link:${LINK} video:${VIDEO}`);

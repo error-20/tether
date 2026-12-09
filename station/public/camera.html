@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>TETHER Camera</title>
+<link rel="stylesheet" href="common.css">
+<style>
+html{font-size:clamp(14px,2.2vmin,20px)}
+body{overflow:hidden;position:fixed;inset:0;background:#000}
+#preview{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;background:#05070b}
+#bar{position:fixed;left:0;right:0;top:0;padding:max(.6rem,env(safe-area-inset-top)) .8rem .6rem;background:linear-gradient(180deg,rgba(0,0,0,.8),transparent);display:flex;gap:.7rem;justify-content:space-between;align-items:center;flex-wrap:wrap}
+h1{margin:0;font-size:1.05rem;letter-spacing:.2em}
+.chip{background:rgba(6,9,15,.72);border:1px solid rgba(255,255,255,.12);border-radius:.6rem;padding:.25rem .6rem;font-size:.8rem}
+#stats{position:fixed;left:.7rem;bottom:calc(5.6rem + env(safe-area-inset-bottom));display:grid;grid-template-columns:auto auto;gap:.15rem 1rem;background:rgba(6,9,15,.72);border:1px solid rgba(255,255,255,.12);border-radius:.8rem;padding:.6rem .9rem;font-size:.85rem}
+#stats span:nth-child(odd){color:var(--dim)}
+#ctl{position:fixed;left:0;right:0;bottom:0;padding:.7rem .8rem max(.8rem,env(safe-area-inset-bottom));display:flex;gap:.6rem;justify-content:center;flex-wrap:wrap;background:linear-gradient(0deg,rgba(0,0,0,.85),transparent)}
+#ctl .btn{background:rgba(14,19,29,.9)} #ctl .btn.on{background:var(--amber);color:#201400}
+#msg{position:fixed;left:50%;top:45%;transform:translateX(-50%);text-align:center;padding:1rem 1.4rem;border-radius:1rem;background:rgba(0,0,0,.8);border:1px solid var(--line);max-width:90vw;display:none;line-height:1.5}
+#start{position:fixed;inset:0;background:radial-gradient(900px 500px at 50% 30%,#16223a,#05070b);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1rem;z-index:5;text-align:center;padding:1.5rem}
+#start h2{margin:0;font-size:2rem;letter-spacing:.2em} #start p{color:var(--dim);max-width:30rem;line-height:1.5;margin:0}
+#start .btn{font-size:1.2rem;padding:.9rem 2rem}
+</style></head><body>
+<video id="preview" playsinline muted autoplay></video>
+<canvas id="cv" width="640" height="360" style="display:none"></canvas>
+<canvas id="synth" width="640" height="360" style="position:fixed;inset:0;width:100%;height:100%;object-fit:cover;display:none"></canvas>
+<div id="bar"><h1>TETHER CAMERA</h1><span class="chip" id="cid">--</span><span class="chip" id="cstat">connecting</span></div>
+<div id="stats" class="mono">
+  <span>frames/s</span><span id="sFps">0</span><span>bitrate</span><span id="sKbps">0 kbps</span><span>frame</span><span id="sFrame">0</span>
+  <span>skipped</span><span id="sSkip">0</span><span>clock offset</span><span id="sOff">--</span><span>ws RTT</span><span id="sRtt">--</span><span>source</span><span id="sSrc">--</span>
+</div>
+<div id="ctl">
+  <button class="btn" id="bFlip">Flip camera</button>
+  <button class="btn" id="bSynth">Synthetic camera: OFF</button>
+  <button class="btn" id="bPause">Pause</button>
+</div>
+<div id="msg"></div>
+<div id="start"><h2>CAMERA</h2><p>This device becomes the vehicle's eye. It streams timestamped JPEG frames to the operator. Needs HTTPS (accept the certificate) and camera permission.</p>
+  <button class="btn primary" id="go">Start streaming</button><button class="btn" id="goSynth">Use synthetic camera (laptop)</button></div>
+<script src="common.js"></script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const CAM_ID = (T.q.get('id') || 'phone1').replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 24) || 'phone1';
+$('cid').textContent = CAM_ID;
+const W = 640, H = 360, FPS = +(T.q.get('fps') || 20), QUALITY = +(T.q.get('q') || 0.6);
+const video = $('preview'), cv = $('cv'), cctx = cv.getContext('2d'), syn = $('synth'), sctx = syn.getContext('2d');
+let stream = null, facing = 'environment', synthetic = false, paused = false, frameNo = 0, skipped = 0, sentBytes = 0, sentFrames = 0, started = false, encoding = false;
+let tel = null, map = null;
+const conn = T.connect({ role: 'camera', id: CAM_ID, on: {
+  tel: m => { tel = m; }, map: m => { map = m; },
+  open: () => { $('cstat').textContent = 'connected'; }, close: () => { $('cstat').textContent = 'reconnecting'; } } });
+
+function showMsg(s) { const m = $('msg'); m.innerHTML = s; m.style.display = s ? 'block' : 'none'; }
+async function startCam() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showMsg('Camera API unavailable. Open this page over <b>https://</b> (accept the certificate) or use the synthetic camera.'); return false;
+  }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
+    video.srcObject = stream; await video.play().catch(() => { }); showMsg('');
+    return true;
+  } catch (e) { showMsg('Camera error: ' + e.name + '. Allow camera access, or use the synthetic camera.'); return false; }
+}
+function setSynthetic(on) {
+  synthetic = on; $('bSynth').textContent = 'Synthetic camera: ' + (on ? 'ON' : 'OFF'); $('bSynth').classList.toggle('on', on);
+  syn.style.display = on ? 'block' : 'none'; video.style.display = on ? 'none' : 'block'; $('sSrc').textContent = on ? 'synthetic (TEL+MAP)' : 'camera ' + facing;
+  if (on && stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+}
+async function begin(syntheticMode) {
+  $('start').style.display = 'none'; T.wakeLock();
+  if (syntheticMode) setSynthetic(true);
+  else { const ok = await startCam(); if (!ok) setSynthetic(true); else setSynthetic(false); }
+  if (!started) { started = true; capture(); }
+}
+$('go').onclick = () => begin(false); $('goSynth').onclick = () => begin(true);
+$('bFlip').onclick = async () => { facing = facing === 'environment' ? 'user' : 'environment'; if (!synthetic) { await startCam(); $('sSrc').textContent = 'camera ' + facing; } };
+$('bSynth').onclick = async () => { if (synthetic) { const ok = await startCam(); setSynthetic(!ok); } else setSynthetic(true); };
+$('bPause').onclick = () => { paused = !paused; $('bPause').textContent = paused ? 'Resume' : 'Pause'; $('bPause').classList.toggle('on', paused); };
+
+// capture loop: fixed-rate timer, encode at most one frame at a time, skip on backpressure
+function capture() {
+  const period = 1000 / FPS; let next = performance.now();
+  function tick() {
+    const now = performance.now(); next = Math.max(next + period, now - period);
+    setTimeout(tick, Math.max(0, next - performance.now()));
+    if (paused || !conn.open) return;
+    if (encoding || conn.buffered() > 200 * 1024) { skipped++; return; }
+    if (synthetic) {
+      T.drawSynthetic(sctx, W, H, tel, map, { watermark: 'SYNTHETIC CAMERA ' + CAM_ID });
+      cctx.drawImage(syn, 0, 0, W, H);
+    } else {
+      if (!stream || video.readyState < 2 || !video.videoWidth) return;
+      const vw = video.videoWidth, vh = video.videoHeight, s = Math.max(W / vw, H / vh), dw = vw * s, dh = vh * s;
+      cctx.drawImage(video, (W - dw) / 2, (H - dh) / 2, dw, dh);
+    }
+    const tcap = Math.round(conn.now()), fr = ++frameNo; encoding = true;
+    cv.toBlob(b => {
+      encoding = false;
+      if (!b) return;
+      if (conn.buffered() > 200 * 1024) { skipped++; return; }
+      const blob = T.buildFrame({ frame: fr, t_cap: tcap, cam: CAM_ID, w: W, h: H }, b);
+      if (conn.sendBin(blob)) { sentBytes += b.size + 80; sentFrames++; }
+    }, 'image/jpeg', QUALITY);
+  }
+  tick();
+}
+let lastS = performance.now();
+setInterval(() => {
+  const n = performance.now(), dt = (n - lastS) / 1000; lastS = n;
+  $('sFps').textContent = (sentFrames / dt).toFixed(1); $('sKbps').textContent = Math.round(sentBytes * 8 / 1000 / dt) + ' kbps';
+  sentFrames = 0; sentBytes = 0;
+  $('sFrame').textContent = frameNo; $('sSkip').textContent = skipped;
+  $('sOff').textContent = conn.synced ? conn.skew().toFixed(0) + ' ms' : 'syncing'; $('sRtt').textContent = conn.rtt == null ? '--' : conn.rtt.toFixed(0) + ' ms';
+}, 1000);
+if (T.q.get('auto') === 'synth') begin(true);
+</script></body></html>

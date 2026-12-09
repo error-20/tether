@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#000000">
+<title>TETHER Operator</title>
+<link rel="stylesheet" href="common.css">
+<style>
+html{font-size:clamp(12px,1.95vmin,22px)}
+body{overflow:hidden;touch-action:none;position:fixed;inset:0}
+#view{position:fixed;inset:0;width:100%;height:100%;background:#000}
+.panel{background:rgba(6,9,15,.68);border:1px solid rgba(255,255,255,.11);border-radius:1rem;padding:.55rem .8rem}
+#mrmFlash{position:fixed;inset:0;pointer-events:none;box-shadow:inset 0 0 0 0 rgba(239,68,68,0);transition:box-shadow .2s}
+#mrmFlash.on{animation:mf .7s infinite}
+@keyframes mf{0%,100%{box-shadow:inset 0 0 12vmin 2vmin rgba(239,68,68,.75)}50%{box-shadow:inset 0 0 6vmin 0 rgba(239,68,68,.2)}}
+#top{position:fixed;left:0;right:0;top:0;padding:max(.6rem,env(safe-area-inset-top)) .7rem 0;display:flex;justify-content:space-between;align-items:flex-start;gap:.6rem;pointer-events:none}
+#tl{min-width:13rem;line-height:1.55;font-size:.82rem;pointer-events:auto}
+#tl .row{display:flex;justify-content:space-between;gap:1rem;color:var(--dim)} #tl b{color:var(--txt);font-weight:600}
+#viewlabel{font-weight:800;letter-spacing:.12em;font-size:.8rem;padding:.2rem .5rem;border-radius:.4rem;display:inline-block;margin-bottom:.3rem}
+#viewlabel.live{background:rgba(34,197,94,.2);color:#6ee7a0} #viewlabel.syn{background:rgba(245,158,11,.25);color:#fbc65a}
+#banner{flex:1;text-align:center;max-width:30rem;margin:0 auto}
+#modePill{display:inline-block;font-size:2rem;font-weight:800;letter-spacing:.14em;padding:.25rem 1.6rem;border-radius:999px;color:#04110a;background:#8b93a7;box-shadow:0 .2rem 1.2rem rgba(0,0,0,.5)}
+#modePill.flash{animation:flash .6s infinite}
+#modeSub{margin-top:.35rem;font-size:.9rem;color:#dbe4f3;text-shadow:0 1px 3px #000;min-height:1.2em}
+#srcChip{display:inline-block;margin-top:.25rem;font-size:.72rem;letter-spacing:.14em;padding:.15rem .55rem;border-radius:.4rem;background:rgba(255,255,255,.12);color:#cfd8e8}
+#tr{width:17.5rem;pointer-events:auto}
+#tr h4{margin:0 0 .3rem;font-size:.7rem;letter-spacing:.16em;color:var(--dim);font-weight:700}
+.lrow{display:flex;justify-content:space-between;align-items:baseline;font-size:.82rem;color:var(--dim);line-height:1.5}
+.lrow b{color:var(--txt);font-size:1.02rem;font-family:var(--mono)}
+.lrow small{color:var(--dim2)}
+#latbar{height:.5rem;background:#1a2233;border-radius:.3rem;position:relative;margin:.3rem 0 .15rem;overflow:hidden}
+#latfill{position:absolute;left:0;top:0;bottom:0;width:0;background:var(--green);border-radius:.3rem;transition:width .15s,background .15s}
+#latmark{position:absolute;right:0;top:-1px;bottom:-1px;width:2px;background:#ef4444}
+#ant{display:none;margin-top:.3rem;font-size:.74rem;font-weight:800;color:#1a1000;background:var(--amber);border-radius:.4rem;padding:.2rem .5rem;text-align:center;letter-spacing:.04em}
+#inj{margin-top:.35rem;display:none;font-size:.74rem;font-weight:700;color:#201400;background:var(--amber);border-radius:.4rem;padding:.2rem .5rem;text-align:center}
+#left{position:fixed;left:.7rem;top:38%;width:11.5rem}
+#left .big{font-size:2.1rem;font-weight:800;font-family:var(--mono)} #left .big small{font-size:.9rem;color:var(--dim);font-weight:500}
+.fb{display:flex;align-items:center;gap:.4rem;font-size:.72rem;color:var(--dim);margin-top:.22rem}
+.fb i{flex:1;height:.42rem;background:#1a2233;border-radius:.3rem;overflow:hidden;display:block}
+.fb i s{display:block;height:100%;background:#4aa3ff;width:0;transition:width .12s}
+.fb.lim i s{background:var(--amber)} .fb span{width:2.1rem} .fb em{width:2.2rem;text-align:right;font-style:normal;font-family:var(--mono)}
+#hazard{margin-top:.5rem;display:flex;align-items:center;gap:.5rem;font-weight:800;letter-spacing:.1em;font-size:.85rem;color:var(--dim2)}
+#hazard svg{width:1.8rem;height:1.8rem} #hazard.on{color:#ff6b5e;animation:flash .6s infinite}
+#mini{position:fixed;right:.7rem;top:38%;padding:.3rem}
+#mini canvas{display:block;width:13rem;height:9rem;border-radius:.7rem;background:#0a0f18}
+#bc{position:fixed;left:50%;bottom:max(.6rem,env(safe-area-inset-bottom));transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:.4rem;width:min(34rem,44vw)}
+#gauge{width:100%;aspect-ratio:680/400;display:block}
+#steer{width:100%;height:1.6rem;position:relative;border-radius:.9rem;background:rgba(6,9,15,.68);border:1px solid rgba(255,255,255,.11)}
+#steer::before{content:"";position:absolute;left:50%;top:.25rem;bottom:.25rem;width:2px;background:#3a475f}
+#knob{position:absolute;top:.2rem;bottom:.2rem;width:1.1rem;margin-left:-.55rem;border-radius:.6rem;background:var(--blue);left:50%}
+#steerTxt{position:absolute;right:.7rem;top:0;line-height:1.6rem;font-size:.7rem;color:var(--dim);font-family:var(--mono)}
+#btns{display:flex;gap:.45rem;flex-wrap:wrap;justify-content:center}
+#btns .btn{font-size:.78rem;padding:.45rem .8rem;border-radius:.7rem;background:rgba(6,9,15,.75)}
+#arm{font-size:1.15rem;padding:.7rem 2.2rem;border-radius:1rem;display:none;letter-spacing:.08em}
+#arm.show{display:block;animation:pulse 1.2s infinite}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(34,197,94,.7)}50%{box-shadow:0 0 0 .9rem rgba(34,197,94,0)}}
+.pedal{position:fixed;bottom:max(.7rem,env(safe-area-inset-bottom));width:min(15vw,11rem);height:min(46vh,19rem);border-radius:1.2rem;background:rgba(6,9,15,.62);
+  border:2px solid rgba(255,255,255,.18);overflow:hidden;touch-action:none}
+.pedal .fill{position:absolute;left:0;right:0;bottom:0;height:0}
+.pedal .lbl{position:absolute;left:0;right:0;top:.6rem;text-align:center;font-weight:800;letter-spacing:.14em;font-size:.85rem;color:rgba(255,255,255,.75);pointer-events:none}
+.pedal .val{position:absolute;left:0;right:0;bottom:.5rem;text-align:center;font-family:var(--mono);font-size:1.2rem;font-weight:700;pointer-events:none;color:#fff}
+.pedal::after{content:"";position:absolute;inset:0;pointer-events:none;background:repeating-linear-gradient(180deg,transparent 0 1.1rem,rgba(255,255,255,.07) 1.1rem 1.2rem)}
+#brake{left:max(.7rem,env(safe-area-inset-left))} #brake .fill{background:linear-gradient(180deg,#ff6b5e,#b91c1c)}
+#throttle{right:max(.7rem,env(safe-area-inset-right))} #throttle .fill{background:linear-gradient(180deg,#4ade80,#15803d)}
+#toast{position:fixed;left:50%;top:26%;transform:translateX(-50%);background:rgba(10,14,22,.92);border:1px solid var(--line);padding:.6rem 1.1rem;border-radius:.8rem;font-size:.95rem;opacity:0;transition:opacity .25s;pointer-events:none;z-index:9}
+#toast.on{opacity:1}
+#offline{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,.6);font-size:1.6rem;font-weight:800;letter-spacing:.1em;color:#ff7b70;z-index:8;text-align:center;pointer-events:none}
+#rot{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:#05070b;z-index:20;font-size:1.4rem;text-align:center;padding:2rem}
+@media (orientation:portrait){#rot{display:flex}}
+@media (max-width:900px){#left,#mini{display:none}}
+</style></head><body>
+<canvas id="view"></canvas>
+<div id="mrmFlash"></div>
+<div id="top">
+  <div id="tl" class="panel">
+    <div id="viewlabel" class="syn">SYNTHETIC VIEW</div>
+    <div class="row"><span>Station link</span><b id="sLink">--</b></div>
+    <div class="row"><span>Vehicle link / video</span><b id="sVeh">--</b></div>
+    <div class="row"><span>Control</span><b id="sOp">--</b></div>
+    <div class="row"><span>Clock / cmd rate</span><b id="sClk">--</b></div>
+  </div>
+  <div id="banner"><div id="modePill">--</div><div id="modeSub"></div><div id="srcChip">SRC --</div></div>
+  <div id="tr" class="panel">
+    <h4>LATENCY</h4>
+    <div class="lrow"><span>Glass-to-glass <small>(here)</small></span><b id="lG">--</b></div>
+    <div class="lrow"><span>Glass-to-glass <small>(vehicle)</small></span><b id="lG2">--</b></div>
+    <div class="lrow"><span>Command uplink</span><b id="lU">--</b></div>
+    <div class="lrow"><span>Total measured</span><b id="lT">--</b></div>
+    <div class="lrow"><span>Envelope delay <small>(used)</small></span><b id="lUsed">--</b></div>
+    <div id="ant"></div>
+    <div id="latbar"><div id="latfill"></div><div id="latmark"></div></div>
+    <div class="lrow"><small>0</small><small>limit 600 ms &rarr; MRM</small></div>
+    <div id="inj"></div>
+  </div>
+</div>
+<div id="left" class="panel">
+  <div class="lrow"><span>FREE SPACE</span></div>
+  <div class="big"><span id="dFree">--</span> <small>m</small></div>
+  <div class="fb" id="fbCam"><span>cam</span><i><s></s></i><em>--</em></div>
+  <div class="fb" id="fbObs"><span>obst</span><i><s></s></i><em>--</em></div>
+  <div class="fb" id="fbFence"><span>fence</span><i><s></s></i><em>--</em></div>
+  <div id="hazard"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M12 3 2 21h20L12 3z"/><path d="M12 10v5M12 18v.5"/></svg><span>HAZARD</span></div>
+</div>
+<div id="mini" class="panel"><canvas id="miniC" width="416" height="288"></canvas></div>
+<div id="bc">
+  <button id="arm" class="btn primary">ARM / TAKE CONTROL</button>
+  <canvas id="gauge" width="680" height="400"></canvas>
+  <div id="steer"><div id="knob"></div><div id="steerTxt">steer 0%</div></div>
+  <div id="btns">
+    <button class="btn" id="bTilt">Enable tilt</button>
+    <button class="btn" id="bCal">Center wheel</button>
+    <button class="btn" id="bArm2">ARM</button>
+    <button class="btn" id="bHand">Handover</button>
+    <button class="btn" id="bFs">Fullscreen</button>
+  </div>
+</div>
+<div id="brake" class="pedal"><div class="fill"></div><div class="lbl">BRAKE</div><div class="val">0%</div></div>
+<div id="throttle" class="pedal"><div class="fill"></div><div class="lbl">THROTTLE</div><div class="val">0%</div></div>
+<div id="toast"></div>
+<div id="offline">STATION LINK LOST<br>reconnecting...</div>
+<div id="rot">Rotate your device to landscape to drive.</div>
+<script src="common.js"></script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const MY_ID = (T.q.get('id') || 'ipad1').replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 24) || 'ipad1';
+let conn, status = null, tel = null, map = null;
+
+// ------------------------------------------------------------------ video path
+let bmp = null, bmpHdr = null, lastFrameAt = 0, lastFrameId = -1, lastCam = '', decoding = false, queued = null, pendingMeasure = null;
+let g2gLocal = null, g2gLast = 0;
+function onBinary(ab) {
+  let f; try { f = T.parseFrame(ab); } catch (e) { return; }
+  if (!f) return;
+  const h = f.header;
+  if (h.cam === lastCam && h.frame < lastFrameId && lastFrameId - h.frame < 1000) return; // late / reordered frame
+  if (decoding) { queued = f; return; }
+  decode(f);
+}
+function decode(f) {
+  decoding = true;
+  createImageBitmap(f.blob).then(b => {
+    if (bmp && bmp.close) try { bmp.close(); } catch (e) { }
+    bmp = b; bmpHdr = f.header; lastFrameAt = performance.now(); lastFrameId = f.header.frame; lastCam = f.header.cam; newFrame = true;
+  }).catch(() => { }).finally(() => { decoding = false; if (queued) { const q = queued; queued = null; decode(q); } });
+}
+let newFrame = false;
+
+const view = $('view'), vctx = view.getContext('2d');
+function sizeView() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  const w = Math.round(innerWidth * dpr), h = Math.round(innerHeight * dpr);
+  if (view.width !== w || view.height !== h) { view.width = w; view.height = h; }
+}
+addEventListener('resize', sizeView); sizeView();
+
+function raf() {
+  requestAnimationFrame(raf);
+  // 2) next rAF after drawing: glass-to-glass = now - t_cap
+  if (pendingMeasure) {
+    const h = pendingMeasure; pendingMeasure = null;
+    const g = Math.max(0, Math.round(conn.now() - h.t_cap));
+    g2gLast = g; g2gLocal = g2gLocal == null ? g : g2gLocal * 0.8 + g * 0.2;
+    conn.send({ type: 'g2g', frame: h.frame, g2g: g, cam: h.cam });
+  }
+  const W = view.width, H = view.height, live = bmp && performance.now() - lastFrameAt < 1200;
+  if (live) {
+    vctx.fillStyle = '#000'; vctx.fillRect(0, 0, W, H);
+    const s = Math.max(W / bmp.width, H / bmp.height), dw = bmp.width * s, dh = bmp.height * s;
+    vctx.drawImage(bmp, (W - dw) / 2, (H - dh) / 2, dw, dh);
+    if (newFrame) { newFrame = false; pendingMeasure = bmpHdr; }
+  } else {
+    T.drawSynthetic(vctx, W, H, tel, map, {});
+  }
+  const lab = $('viewlabel');
+  if (live) { lab.className = 'live'; lab.textContent = 'LIVE CAMERA ' + (bmpHdr.cam || ''); }
+  else { lab.className = 'syn'; lab.textContent = bmp ? 'SYNTHETIC VIEW (camera lost)' : 'SYNTHETIC VIEW'; }
+}
+
+// ------------------------------------------------------------------ inputs
+const inp = { tp: { brake: 0, throttle: 0 }, kb: { w: 0, s: 0, a: 0, d: 0, thr: 0, brk: 0, st: 0 }, keys: {}, tilt: { on: false, center: +(localStorage.tetherCenter || 0), raw: null, val: 0, ang: 0, seen: false } };
+for (const id of ['brake', 'throttle']) {
+  const el = $(id), ptrs = new Map();
+  const upd = () => { let v = 0; for (const x of ptrs.values()) v = Math.max(v, x); inp.tp[id] = v; };
+  const val = e => { const r = el.getBoundingClientRect(); return T.clamp((r.bottom - e.clientY) / r.height, 0, 1); };
+  el.addEventListener('pointerdown', e => { e.preventDefault(); try { el.setPointerCapture(e.pointerId); } catch (x) { } ptrs.set(e.pointerId, val(e)); upd(); });
+  el.addEventListener('pointermove', e => { if (ptrs.has(e.pointerId)) { ptrs.set(e.pointerId, val(e)); upd(); } });
+  const end = e => { ptrs.delete(e.pointerId); upd(); };
+  el.addEventListener('pointerup', end); el.addEventListener('pointercancel', end); el.addEventListener('lostpointercapture', end);
+  el.addEventListener('contextmenu', e => e.preventDefault());
+}
+addEventListener('keydown', e => {
+  if (e.repeat) return;
+  const k = e.key.toLowerCase();
+  const m = { w: 'w', arrowup: 'w', s: 's', arrowdown: 's', ' ': 's', a: 'a', arrowleft: 'a', d: 'd', arrowright: 'd' }[k];
+  if (m) { inp.kb[m] = 1; e.preventDefault(); }
+  if (k === 'enter' || k === 'e') doArm();
+  if (k === 'c') calibrate();
+});
+addEventListener('keyup', e => {
+  const k = e.key.toLowerCase();
+  const m = { w: 'w', arrowup: 'w', s: 's', arrowdown: 's', ' ': 's', a: 'a', arrowleft: 'a', d: 'd', arrowright: 'd' }[k];
+  if (m) inp.kb[m] = 0;
+});
+addEventListener('blur', () => { inp.kb.w = inp.kb.s = inp.kb.a = inp.kb.d = 0; });
+
+// tilt: world-up vector in device frame, projected into the screen plane = wheel angle (works held like a steering wheel)
+function screenAngle() {
+  let a = (screen.orientation && typeof screen.orientation.angle === 'number') ? screen.orientation.angle : (typeof window.orientation === 'number' ? window.orientation : 0);
+  return ((a % 360) + 360) % 360;
+}
+function onOrient(e) {
+  if (e.beta == null || e.gamma == null) return;
+  const b = e.beta * Math.PI / 180, g = e.gamma * Math.PI / 180;
+  const ux = -Math.cos(b) * Math.sin(g), uy = Math.sin(b), A = screenAngle() * Math.PI / 180;
+  const up = ux * Math.sin(A) + uy * Math.cos(A), right = ux * Math.cos(A) - uy * Math.sin(A);
+  let deg = Math.atan2(-right, up) * 180 / Math.PI; // clockwise = positive = steer right
+  if (T.q.get('inv') === '1') deg = -deg;   // ?inv=1 flips the tilt direction if a device reports it mirrored
+  inp.tilt.raw = deg; inp.tilt.seen = true;
+}
+let tiltBound = false;
+async function enableTilt() {
+  if (inp.tilt.on) { inp.tilt.on = false; $('bTilt').textContent = 'Enable tilt'; return; }
+  if (typeof DeviceOrientationEvent === 'undefined') { toast('No tilt sensor on this device. Use keys / pedals / gamepad.'); return; }
+  try {
+    if (typeof DeviceOrientationEvent.requestPermission === 'function') {
+      const r = await DeviceOrientationEvent.requestPermission();
+      if (r !== 'granted') { toast('Motion permission denied. Settings > Safari > Motion & Orientation Access.'); return; }
+    }
+  } catch (e) { toast('Tilt permission error: ' + e.message); return; }
+  if (!tiltBound) { addEventListener('deviceorientation', onOrient); tiltBound = true; }
+  inp.tilt.on = true; inp.tilt.seen = false; $('bTilt').textContent = 'Tilt ON';
+  setTimeout(() => { if (!inp.tilt.seen) { toast('No orientation data (desktop?). Use keys or gamepad.'); inp.tilt.on = false; $('bTilt').textContent = 'Enable tilt'; } else { calibrate(); } }, 1200);
+}
+function calibrate() {
+  if (inp.tilt.raw != null) { inp.tilt.center = inp.tilt.raw; localStorage.tetherCenter = inp.tilt.center; toast('Wheel centered'); }
+  else toast('Enable tilt first');
+}
+$('bTilt').onclick = enableTilt; $('bCal').onclick = calibrate;
+
+function pad() {
+  const gps = navigator.getGamepads ? navigator.getGamepads() : [];
+  for (const g of gps) if (g && g.connected) {
+    const ax = g.axes[0] || 0, rt = g.buttons[7] ? g.buttons[7].value : 0, lt = g.buttons[6] ? g.buttons[6].value : 0;
+    return { st: Math.abs(ax) > 0.08 ? ax : 0, thr: Math.max(rt, g.buttons[0] && g.buttons[0].pressed ? 1 : 0), brk: Math.max(lt, g.buttons[1] && g.buttons[1].pressed ? 1 : 0), arm: !!(g.buttons[9] && g.buttons[9].pressed) || !!(g.buttons[3] && g.buttons[3].pressed) };
+  }
+  return null;
+}
+let padArmPrev = false;
+
+// current command (computed every 20 ms)
+const cmd = { throttle: 0, brake: 0, steer: 0, src: '-' };
+let seq = 0, lastT = performance.now(), sentCount = 0, sentRate = 0, sentT = performance.now();
+function ramp(cur, target, up, down, dt) { return target > cur ? Math.min(target, cur + up * dt) : Math.max(target, cur - down * dt); }
+function loop() {
+  const now = performance.now(), dt = Math.min(0.1, (now - lastT) / 1000); lastT = now;
+  const kb = inp.kb, gp = pad();
+  kb.thr = ramp(kb.thr, kb.w, 2.5, 8, dt); kb.brk = ramp(kb.brk, kb.s, 6, 8, dt);
+  kb.st = ramp(kb.st, kb.d - kb.a, 3.2, 6, dt);
+  let tiltSt = 0;
+  if (inp.tilt.on && inp.tilt.raw != null) {
+    let d = inp.tilt.raw - inp.tilt.center; while (d > 180) d -= 360; while (d < -180) d += 360;
+    inp.tilt.ang = d;
+    const dz = 2.0; let v = Math.abs(d) < dz ? 0 : (Math.abs(d) - dz) / (40 - dz) * Math.sign(d);
+    tiltSt = T.clamp(v, -1, 1); inp.tilt.val += (tiltSt - inp.tilt.val) * 0.45; tiltSt = inp.tilt.val;
+  }
+  const thr = Math.max(inp.tp.throttle, kb.thr, gp ? gp.thr : 0), brk = Math.max(inp.tp.brake, kb.brk, gp ? gp.brk : 0);
+  let st = 0, src = '-';
+  if (gp && gp.st) { st = gp.st; src = 'PAD'; } else if (Math.abs(kb.st) > 0.01) { st = kb.st; src = 'KEYS'; } else if (inp.tilt.on) { st = tiltSt; src = 'TILT'; }
+  cmd.throttle = T.clamp(thr, 0, 1); cmd.brake = T.clamp(brk, 0, 1); cmd.steer = T.clamp(st, -1, 1); cmd.src = src;
+  if (gp && gp.arm && !padArmPrev) doArm(); padArmPrev = gp ? gp.arm : false;
+  if (conn && conn.open) {
+    conn.send({ type: 'cmd', seq: ++seq, throttle: +cmd.throttle.toFixed(3), brake: +cmd.brake.toFixed(3), steer: +cmd.steer.toFixed(3), t: Math.round(conn.now()) });
+    sentCount++;
+  }
+  if (now - sentT > 1000) { sentRate = sentCount * 1000 / (now - sentT); sentCount = 0; sentT = now; }
+}
+setInterval(loop, 20);
+
+function doArm() { if (conn && conn.send({ type: 'arm' })) toast('ARM requested'); else toast('Not connected'); }
+$('arm').onclick = doArm; $('bArm2').onclick = doArm;
+$('bHand').onclick = () => { const to = prompt('Hand control to station id:', 'phone1'); if (to) { conn.send({ type: 'handover', to: to.trim() }); toast('Handover requested -> ' + to); } };
+$('bFs').onclick = () => { const e = document.documentElement; (e.requestFullscreen || e.webkitRequestFullscreen || (() => toast('Fullscreen unsupported: Share > Add to Home Screen')) ).call(e); };
+let toastT = 0;
+function toast(s) { const t = $('toast'); t.textContent = s; t.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), 2200); }
+
+// ------------------------------------------------------------------ HUD
+const gauge = $('gauge'), gctx = gauge.getContext('2d'), miniC = $('miniC'), mctx = miniC.getContext('2d');
+const trail = [];
+function drawGauge(v, vmax, mode) {
+  const W = gauge.width, H = gauge.height, cx = W / 2, cy = H * 0.78, R = W * 0.41, th = R * 0.2, MAX = 80;
+  gctx.clearRect(0, 0, W, H);
+  const a0 = Math.PI, a1 = 2 * Math.PI, ang = k => a0 + (a1 - a0) * T.clamp(k / MAX, 0, 1);
+  const arc = (k0, k1, col, r, w) => { gctx.beginPath(); gctx.arc(cx, cy, r, ang(k0), ang(k1)); gctx.strokeStyle = col; gctx.lineWidth = w; gctx.lineCap = 'butt'; gctx.stroke(); };
+  // backing
+  gctx.fillStyle = 'rgba(6,9,15,.7)'; gctx.beginPath(); gctx.arc(cx, cy, R + th * 0.9, Math.PI, 2 * Math.PI); gctx.lineTo(cx + R + th * 0.9, H); gctx.lineTo(cx - R - th * 0.9, H); gctx.closePath(); gctx.fill();
+  arc(0, MAX, '#1b2434', R, th);
+  const vm = T.clamp(vmax, 0, MAX);
+  if (vm < MAX) arc(vm, MAX, 'rgba(239,68,68,.55)', R, th);            // red zone = above the envelope
+  arc(0, Math.min(v, MAX), T.modeInfo(mode).color, R, th * 0.62);
+  // ticks
+  gctx.fillStyle = '#8b97ad'; gctx.font = '600 ' + (W * 0.036) + 'px system-ui'; gctx.textAlign = 'center'; gctx.textBaseline = 'middle';
+  for (let k = 0; k <= MAX; k += 20) {
+    const a = ang(k), x = cx + Math.cos(a) * (R + th * 0.85), y = cy + Math.sin(a) * (R + th * 0.85);
+    gctx.fillText(k, T.clamp(x, 14, W - 14), y - (k === 0 || k === MAX ? 0 : 0));
+  }
+  // v_max needle
+  const a = ang(vm); gctx.strokeStyle = '#fbbf24'; gctx.lineWidth = 5;
+  gctx.beginPath(); gctx.moveTo(cx + Math.cos(a) * (R - th * 0.65), cy + Math.sin(a) * (R - th * 0.65)); gctx.lineTo(cx + Math.cos(a) * (R + th * 0.6), cy + Math.sin(a) * (R + th * 0.6)); gctx.stroke();
+  // text
+  gctx.fillStyle = '#fff'; gctx.textBaseline = 'alphabetic'; gctx.font = '800 ' + (W * 0.2) + 'px system-ui'; gctx.fillText(Math.round(v), cx, cy - R * 0.12);
+  gctx.fillStyle = '#8b97ad'; gctx.font = '600 ' + (W * 0.04) + 'px system-ui'; gctx.fillText('km/h', cx, cy + W * 0.02);
+  gctx.fillStyle = '#fbbf24'; gctx.font = '700 ' + (W * 0.042) + 'px system-ui';
+  gctx.fillText('v_max ' + Math.round(vm) + ' km/h  (cap 80)', cx, cy + W * 0.075);
+}
+function fbar(id, val, lim) {
+  const el = $(id); el.querySelector('s').style.width = T.clamp((val || 0) / 100 * 100, 0, 100) + '%';
+  el.querySelector('em').textContent = val == null ? '--' : Math.round(val); el.classList.toggle('lim', !!lim);
+}
+function hud() {
+  const now = performance.now();
+  const telOk = tel && now - conn.telAt < 1000;
+  $('offline').style.display = conn.open ? 'none' : 'flex';
+  $('sLink').textContent = conn.open ? 'OK ' + (conn.rtt != null ? conn.rtt.toFixed(0) + ' ms' : '') : 'LOST';
+  const st = status;
+  $('sVeh').innerHTML = st ? `<span class="dot ${st.link_up ? 'on' : 'off'}"></span>${st.link_up ? 'link' : 'NO LINK'} <span class="dot ${st.video_up ? 'on' : 'off'}"></span>${st.video_up ? 'video' : 'NO VIDEO'}` : '--';
+  $('sClk').textContent = (conn.synced ? 'skew ' + conn.skew().toFixed(0) + ' ms' : 'syncing') + ' / ' + sentRate.toFixed(0) + ' Hz';
+  const im = st && st.impair, injOn = im && (im.delay_ms > 0 || im.jitter_ms > 0 || im.loss_pct > 0);
+  const inj = $('inj'); inj.style.display = injOn ? 'block' : 'none';
+  if (injOn) inj.textContent = `INJECTED: +${Math.round(im.delay_ms)} ms ±${Math.round(im.jitter_ms)}  loss ${im.loss_pct}%`;
+  $('lG').textContent = g2gLocal == null ? '--' : Math.round(g2gLocal) + ' ms';
+  if (!telOk) { drawGauge(0, 0, 'DISARMED'); $('modePill').textContent = tel ? 'NO TELEMETRY' : 'WAITING'; $('modePill').style.background = '#8b93a7'; $('modeSub').textContent = 'vehicle not sending telemetry'; $('arm').classList.remove('show'); return; }
+  const L = tel.lat || {};
+  $('lG2').textContent = L.g2g == null ? '--' : Math.round(L.g2g) + ' ms' + (L.stale ? ' STALE' : '');
+  $('lU').textContent = L.up == null ? '--' : Math.round(L.up) + ' ms';
+  $('lT').textContent = L.total == null ? '--' : Math.round(L.total) + ' ms';
+  $('lUsed').textContent = L.used == null ? '--' : Math.round(L.used) + ' ms';
+  const an = $('ant'); an.style.display = L.ant ? 'block' : 'none';
+  if (L.ant) an.textContent = L.ant === 'coverage' ? 'ANTICIPATING: dead zone ahead (+' + Math.max(0, Math.round((L.used || 0) - (L.total || 0))) + ' ms)' : 'ANTICIPATING: latency rising';
+  const f = $('latfill'); f.style.width = T.clamp((Math.max(L.total || 0, L.used || 0)) / T.LAT_LIMIT * 100, 0, 100) + '%';
+  f.style.background = (L.total || 0) > 450 ? (L.total > 550 ? '#ef4444' : '#f59e0b') : '#22c55e';
+  const mi = T.modeInfo(tel.mode), pill = $('modePill');
+  pill.textContent = mi.label; pill.style.background = mi.color; pill.style.color = tel.mode === 'DISARMED' ? '#0a0f18' : (tel.mode === 'MRM' || tel.mode === 'SAFE_STOP') ? '#fff' : '#04110a';
+  pill.classList.toggle('flash', tel.mode === 'MRM');
+  $('mrmFlash').classList.toggle('on', tel.mode === 'MRM');
+  let sub = '';
+  switch (tel.mode) {
+    case 'NORMAL': sub = 'Operator command passing through'; break;
+    case 'LIMITED': sub = 'Envelope limiting speed to ' + Math.round(T.kmh(tel.v_max)) + ' km/h'; break;
+    case 'MRM': sub = 'MINIMAL RISK MANEUVER: ' + (tel.mrm_reason || 'stopping'); break;
+    case 'SAFE_STOP': sub = 'Stopped. Press ARM to resume'; break;
+    default: sub = 'No operator. Press ARM to take control';
+  }
+  $('modeSub').textContent = sub; $('srcChip').textContent = 'SRC ' + (tel.src || '--');
+  const mine = tel.op === MY_ID;
+  $('sOp').textContent = tel.op ? (mine ? 'YOU (' + MY_ID + ')' : 'other: ' + tel.op) : 'nobody';
+  $('arm').classList.toggle('show', tel.mode === 'DISARMED' || tel.mode === 'SAFE_STOP');
+  $('dFree').textContent = Math.round(tel.d_free);
+  const m = Math.min(tel.d_cam, tel.d_obs, tel.d_fence);
+  fbar('fbCam', tel.d_cam, tel.d_cam === m); fbar('fbObs', tel.d_obs, tel.d_obs === m); fbar('fbFence', Math.min(tel.d_fence, 100), tel.d_fence === m);
+  $('hazard').classList.toggle('on', !!tel.hazard);
+  drawGauge(T.kmh(tel.v), T.kmh(tel.v_max), tel.mode);
+  // pedals + steer
+  for (const [id, v] of [['brake', cmd.brake], ['throttle', cmd.throttle]]) { const el = $(id); el.querySelector('.fill').style.height = (v * 100) + '%'; el.querySelector('.val').textContent = Math.round(v * 100) + '%'; }
+  $('knob').style.left = (50 + cmd.steer * 48) + '%';
+  $('steerTxt').textContent = 'steer ' + Math.round(cmd.steer * 100) + '%  ' + cmd.src + (inp.tilt.on ? ' ' + inp.tilt.ang.toFixed(0) + '°' : '');
+  // minimap
+  if (!trail.length || Math.hypot(tel.x - trail[trail.length - 1][0], tel.y - trail[trail.length - 1][1]) > 1) { trail.push([tel.x, tel.y]); if (trail.length > 200) trail.shift(); }
+  T.drawMap(mctx, miniC.width, miniC.height, tel, map, { trail, pad: 14, labels: false, cone: true });
+}
+setInterval(hud, 50);
+
+// ------------------------------------------------------------------ boot
+conn = T.connect({ role: 'operator', id: MY_ID, onBinary, on: { tel: m => { tel = m; }, map: m => { map = m; }, status: s => { status = s; } } });
+requestAnimationFrame(raf);
+T.wakeLock();
+document.addEventListener('gesturestart', e => e.preventDefault());
+document.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+</script></body></html>

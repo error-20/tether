@@ -1,0 +1,46 @@
+# CI for TETHER. The QNX build (qcc, QNX SDP 8.0) and the QEMU end-to-end run need a licensed SDP and
+# cannot run on GitHub runners; they are covered by `scripts/tether.sh test` on a developer machine.
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Unit tests (host build of the safety core)
+        run: make -C qnx test
+      - name: Host integration test (all Tether processes + scripted station)
+        run: sh qnx/tests/integration_host.sh
+      - name: Syntax check of all JavaScript
+        run: |
+          for f in station/*.js station/public/*.js tools/*.js; do
+            echo "node --check $f"; node --check "$f"
+          done
+      - name: Shell script syntax
+        run: |
+          for f in scripts/*.sh qnx/target/*.sh qnx/tests/*.sh; do bash -n "$f"; done
+      - name: Station smoke test (station + mock vehicle + autodrive)
+        run: |
+          set -e
+          node station/server.js --http-port 8092 --https-port 8445 --udp-link 47300 --udp-video 47301 > station.log 2>&1 &
+          echo $! > station.pid
+          node tools/mock-vehicle.js --link 47300 --video 47301 --quiet > mock.log 2>&1 &
+          echo $! > mock.pid
+          sleep 3
+          for p in / /operator.html /camera.html /mission.html /common.js; do
+            curl -fsS -o /dev/null "http://localhost:8092$p" && echo "GET $p ok"
+          done
+          curl -fsS http://localhost:8092/api/info
+          echo
+          rc=0
+          node tools/autodrive.js --url ws://localhost:8092/ws --scenario drive --seconds 20 --quiet || rc=$?
+          kill "$(cat station.pid)" "$(cat mock.pid)" 2>/dev/null || true
+          if [ "$rc" -ne 0 ]; then tail -n 30 station.log mock.log; fi
+          exit $rc

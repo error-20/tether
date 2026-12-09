@@ -1,0 +1,527 @@
+#!/usr/bin/env node
+'use strict';
+/*
+ * TETHER station server — zero dependencies.
+ *   HTTPS :8443 (+ HTTP :8080)  static files + WebSocket /ws  (browsers)
+ *   UDP   :47000 link, :47001 video                              (vehicle)
+ * Contract: docs/PROTOCOL.md
+ */
+const http = require('http');
+const https = require('https');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const dgram = require('dgram');
+const cp = require('child_process');
+
+// ---------------------------------------------------------------- CLI
+function arg(name, def) {
+  const a = process.argv.slice(2);
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] === '--' + name && i + 1 < a.length) return a[i + 1];
+    if (a[i].startsWith('--' + name + '=')) return a[i].slice(name.length + 3);
+  }
+  return def;
+}
+if (process.argv.includes('--help') || process.argv.includes('-h')) {
+  console.log('usage: node server.js [--http-port 8080] [--https-port 8443] [--udp-link 47000] [--udp-video 47001] [--bind 0.0.0.0] [--san ip1,ip2]');
+  process.exit(0);
+}
+const CFG = {
+  httpPort: +arg('http-port', 8080),
+  httpsPort: +arg('https-port', 8443),
+  udpLink: +arg('udp-link', 47000),
+  udpVideo: +arg('udp-video', 47001),
+  bind: arg('bind', '0.0.0.0'),
+};
+const PUBLIC = path.join(__dirname, 'public');
+const CERTS = path.join(__dirname, 'certs');
+const UP_TIMEOUT = 2000;
+
+const t0 = Date.now();
+const log = (...a) => console.log(((Date.now() - t0) / 1000).toFixed(1).padStart(7) + 's', ...a);
+process.on('uncaughtException', e => log('!! uncaught', e && e.stack || e));
+process.on('unhandledRejection', e => log('!! unhandled', e && e.stack || e));
+
+// ---------------------------------------------------------------- LAN + cert
+function lanIPs() {
+  const out = [];
+  const ifs = os.networkInterfaces();
+  for (const name of Object.keys(ifs)) for (const i of ifs[name] || []) {
+    if (i.family === 'IPv4' && !i.internal) out.push({ name, ip: i.address });
+  }
+  const score = ip => /^192\.168\./.test(ip) ? 0 : /^10\./.test(ip) ? 1 : /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ? 2 : 3;
+  out.sort((a, b) => score(a.ip) - score(b.ip));
+  return out;
+}
+
+function findOpenssl() {
+  const cands = ['openssl', 'C:/Program Files/Git/usr/bin/openssl.exe', 'C:/Program Files/Git/mingw64/bin/openssl.exe',
+    'C:/Program Files (x86)/Git/usr/bin/openssl.exe'];
+  for (const c of cands) {
+    try {
+      const r = cp.spawnSync(c, ['version'], { encoding: 'utf8' });
+      if (r.status === 0) return c;
+    } catch (_) { /* next */ }
+  }
+  return null;
+}
+
+function ensureCert(ips) {
+  const keyP = path.join(CERTS, 'key.pem'), certP = path.join(CERTS, 'cert.pem'), ipsP = path.join(CERTS, 'ips.txt');
+  const want = ips.slice().sort().join(',');
+  let have = null;
+  try { have = fs.readFileSync(ipsP, 'utf8').trim(); } catch (_) { /* none */ }
+  const exists = fs.existsSync(keyP) && fs.existsSync(certP);
+  // user-provided certs (no ips.txt) are never overwritten
+  if (exists && (have === null || have === want)) return { key: fs.readFileSync(keyP), cert: fs.readFileSync(certP) };
+  const ossl = findOpenssl();
+  if (!ossl) { log('!! openssl not found; HTTPS disabled (put key.pem/cert.pem in station/certs/)'); return null; }
+  fs.mkdirSync(CERTS, { recursive: true });
+  const san = ['DNS:localhost', 'IP:127.0.0.1', ...ips.map(i => 'IP:' + i)];
+  const conf = path.join(CERTS, 'openssl.cnf');
+  fs.writeFileSync(conf, [
+    '[req]', 'distinguished_name=dn', 'x509_extensions=v3', 'prompt=no',
+    '[dn]', 'CN=tether-station', 'O=TETHER',
+    '[v3]', 'subjectAltName=' + san.join(','), 'basicConstraints=CA:FALSE', 'keyUsage=digitalSignature,keyEncipherment', 'extendedKeyUsage=serverAuth',
+  ].join('\n'));
+  const r = cp.spawnSync(ossl, ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '825', '-keyout', keyP, '-out', certP, '-config', conf],
+    { encoding: 'utf8' });
+  if (r.status !== 0 || !fs.existsSync(certP)) { log('!! openssl failed:', (r.stderr || '').slice(0, 300)); return null; }
+  fs.writeFileSync(ipsP, want);
+  log('generated self-signed cert for', san.join(' '));
+  return { key: fs.readFileSync(keyP), cert: fs.readFileSync(certP) };
+}
+
+// ---------------------------------------------------------------- state
+const clients = new Set();
+let impair = { delay_ms: 0, jitter_ms: 0, loss_pct: 0 };
+let lastMap = null;        // JSON string (with type)
+let lastCov = null;        // JSON string (with type)
+const evtSeen = new Set(); // "seq:hash" of relayed recorder events
+const evts = [];           // JSON strings
+let lastTel = null;
+let rttMs = null;
+let linkAddr = null, videoAddr = null;
+let lastLink = 0, lastVideo = 0;
+let linkUp = false, videoUp = false;
+const stats = { cmd_in: 0, cmd_fwd: 0, cmd_drop: 0, frames_in: 0, frames_drop: 0, g2g_fwd: 0, tel: 0 };
+
+// ---------------------------------------------------------------- WebSocket (RFC6455)
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const MAX_MSG = 8 * 1024 * 1024;
+
+function frame(op, payload) {
+  const n = payload.length;
+  let h;
+  if (n < 126) { h = Buffer.allocUnsafe(2); h[1] = n; }
+  else if (n < 65536) { h = Buffer.allocUnsafe(4); h[1] = 126; h.writeUInt16BE(n, 2); }
+  else { h = Buffer.allocUnsafe(10); h[1] = 127; h.writeUInt32BE(0, 2); h.writeUInt32BE(n, 6); }
+  h[0] = 0x80 | op;
+  return Buffer.concat([h, payload]);
+}
+
+function wsSendRaw(c, buf, droppable) {
+  const s = c.sock;
+  if (!s || s.destroyed || !s.writable) return false;
+  if (droppable && s.writableLength > 1.5 * 1024 * 1024) return false;
+  try { s.write(buf); return true; } catch (_) { return false; }
+}
+const sendText = (c, str, droppable) => wsSendRaw(c, frame(1, Buffer.from(str)), droppable);
+const sendJSON = (c, o) => sendText(c, JSON.stringify(o));
+
+function handshake(req, socket) {
+  const u = (req.url || '').split('?')[0];
+  const key = req.headers['sec-websocket-key'];
+  if (u !== '/ws' || !key || String(req.headers.upgrade || '').toLowerCase() !== 'websocket') {
+    socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); return;
+  }
+  const accept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
+  socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
+  socket.setNoDelay(true);
+  const c = {
+    sock: socket, role: null, id: null, buf: Buffer.alloc(0), frag: null, fragLen: 0, lastPong: Date.now(),
+    addr: (req.socket.remoteAddress || '').replace('::ffff:', ''), frames: 0, bytes: 0, fps: 0, kbps: 0, lastFrame: 0,
+    w: 0, h: 0, lastCmd: 0, cmds: 0, cmdHz: 0, subVideo: false, closed: false,
+  };
+  clients.add(c);
+  socket.on('data', d => {
+    try { onData(c, d); } catch (e) { log('ws parse error', e.message); closeClient(c, 1002); }
+  });
+  socket.on('error', () => { });
+  socket.on('close', () => dropClient(c));
+}
+
+function closeClient(c, code) {
+  if (c.closed) return;
+  try { const b = Buffer.alloc(2); b.writeUInt16BE(code || 1000); c.sock.write(frame(8, b)); c.sock.end(); } catch (_) { /* gone */ }
+  setTimeout(() => { try { c.sock.destroy(); } catch (_) { } }, 500);
+  dropClient(c);
+}
+function dropClient(c) {
+  if (c.closed) return;
+  c.closed = true;
+  clients.delete(c);
+  if (c.role) log('ws -', c.role, c.id, c.addr);
+}
+
+function onData(c, d) {
+  c.lastPong = Date.now(); // any inbound data proves liveness
+  c.buf = c.buf.length ? Buffer.concat([c.buf, d]) : d;
+  for (;;) {
+    const b = c.buf;
+    if (b.length < 2) return;
+    const fin = (b[0] & 0x80) !== 0, op = b[0] & 0x0f, masked = (b[1] & 0x80) !== 0;
+    let len = b[1] & 0x7f, off = 2;
+    if (len === 126) { if (b.length < 4) return; len = b.readUInt16BE(2); off = 4; }
+    else if (len === 127) {
+      if (b.length < 10) return;
+      const hi = b.readUInt32BE(2), lo = b.readUInt32BE(6);
+      if (hi !== 0 || lo > MAX_MSG) { closeClient(c, 1009); return; }
+      len = lo; off = 10;
+    }
+    if (len > MAX_MSG) { closeClient(c, 1009); return; }
+    let mask = null;
+    if (masked) { if (b.length < off + 4) return; mask = b.subarray(off, off + 4); off += 4; }
+    if (b.length < off + len) return;
+    let payload = Buffer.from(b.subarray(off, off + len)); // copy so unmasking does not touch the shared buffer
+    if (mask) for (let i = 0; i < len; i++) payload[i] ^= mask[i & 3];
+    c.buf = b.subarray(off + len);
+
+    if (op >= 8) { // control frames are never fragmented
+      if (op === 8) { closeClient(c, 1000); return; }
+      if (op === 9) wsSendRaw(c, frame(10, payload));
+      if (op === 10) c.lastPong = Date.now();
+      continue;
+    }
+    if (op === 0) { // continuation
+      if (!c.frag) { closeClient(c, 1002); return; }
+      c.frag.chunks.push(payload); c.fragLen += payload.length;
+      if (c.fragLen > MAX_MSG) { closeClient(c, 1009); return; }
+      if (fin) { const m = Buffer.concat(c.frag.chunks), o = c.frag.op; c.frag = null; c.fragLen = 0; onMessage(c, o, m); }
+    } else if (op === 1 || op === 2) {
+      if (!fin) { c.frag = { op, chunks: [payload] }; c.fragLen = payload.length; }
+      else onMessage(c, op, payload);
+    } else { closeClient(c, 1002); return; }
+  }
+}
+
+// ---------------------------------------------------------------- impairment
+// Applied to camera frames (toward operators) and operator->vehicle messages.
+// Delay is REAL (frames/commands are really held back), so measured g2g / op_delay
+// already include it; it is also reported separately as "injected".
+function impaired(kind, fn) {
+  const im = impair;
+  if (im.loss_pct > 0 && Math.random() * 100 < im.loss_pct) { if (kind === 'video') stats.frames_drop++; else stats.cmd_drop++; return; }
+  const d = im.delay_ms + (im.jitter_ms > 0 ? Math.random() * im.jitter_ms : 0);
+  if (d < 1) fn(); else setTimeout(fn, d);
+}
+
+const num = (v, lo, hi, def) => { v = +v; return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def; };
+const safeId = (s, def) => (typeof s === 'string' && /^[A-Za-z0-9_.-]{1,24}$/.test(s)) ? s : def;
+
+// ---------------------------------------------------------------- browser messages
+function onMessage(c, op, payload) {
+  if (op === 2) return onBinary(c, payload);
+  let m;
+  try { m = JSON.parse(payload.toString('utf8')); } catch (_) { return; }
+  if (!m || typeof m !== 'object') return;
+  switch (m.type) {
+    case 'hello': {
+      const role = ['operator', 'camera', 'mission'].includes(m.role) ? m.role : null;
+      if (!role) return;
+      c.role = role; c.id = safeId(m.id, role === 'operator' ? 'ipad1' : role === 'camera' ? 'phone1' : 'tv');
+      log('ws +', role, c.id, c.addr);
+      if (lastMap) sendText(c, lastMap);
+      if (lastCov) sendText(c, lastCov);
+      for (const e of evts) sendText(c, e);
+      sendJSON(c, statusObj());
+      break;
+    }
+    case 'sync':
+      sendJSON(c, { type: 'sync', c: m.c, s: Date.now() });
+      break;
+    case 'subscribe':
+      c.subVideo = !!m.video;
+      break;
+    case 'cmd': {
+      if (c.role !== 'operator') return;
+      stats.cmd_in++; c.cmds++; c.lastCmd = Date.now();
+      const thr = num(m.throttle, 0, 1, 0), brk = num(m.brake, 0, 1, 0), st = num(m.steer, -1, 1, 0);
+      const seq = (num(m.seq, 0, 4294967295, 0)) >>> 0;
+      const t = +m.t, id = c.id;
+      impaired('cmd', () => {
+        let d = Number.isFinite(t) ? Date.now() - t : 0;
+        if (!(d >= 0)) d = 0; if (d > 10000) d = 10000;
+        stats.cmd_fwd++;
+        sendLink(`CMD ${seq} ${thr.toFixed(3)} ${brk.toFixed(3)} ${st.toFixed(3)} ${Math.round(d)} ${id}`);
+      });
+      break;
+    }
+    case 'arm':
+      if (c.role !== 'operator') return;
+      log('ARM from', c.id);
+      impaired('cmd', () => sendLink('ARM ' + c.id));
+      break;
+    case 'handover': {
+      if (c.role !== 'operator') return;
+      const to = safeId(m.to, null); if (!to) return;
+      log('HANDOVER', c.id, '->', to);
+      impaired('cmd', () => sendLink(`HANDOVER ${c.id} ${to}`));
+      break;
+    }
+    case 'g2g': {
+      if (c.role !== 'operator') return;
+      const g = Math.round(num(m.g2g, 0, 60000, NaN));
+      if (!Number.isFinite(g)) return;
+      const fr = Math.round(num(m.frame, 0, 4294967295, 0)), cam = safeId(m.cam, 'cam');
+      stats.g2g_fwd++;
+      sendVideo(`G2G ${fr} ${g} ${cam}`);
+      break;
+    }
+    case 'impair': {
+      if (c.role !== 'mission') return;
+      impair = { delay_ms: num(m.delay_ms, 0, 5000, 0), jitter_ms: num(m.jitter_ms, 0, 2000, 0), loss_pct: num(m.loss_pct, 0, 100, 0) };
+      log('IMPAIR', JSON.stringify(impair));
+      broadcastStatus();
+      break;
+    }
+    case 'inject': {
+      if (c.role !== 'mission') return;
+      const k = String(m.key || ''), v = String(m.value == null ? '' : m.value);
+      if (/^[A-Za-z0-9_]{1,24}$/.test(k) && /^[A-Za-z0-9_.-]{1,24}$/.test(v)) sendLink(`INJECT ${k} ${v}`);
+      break;
+    }
+    default: break;
+  }
+}
+
+function onBinary(c, buf) {
+  if (c.role !== 'camera') return;
+  if (buf.length < 6) return;
+  const hl = buf.readUInt32BE(0);
+  if (hl < 2 || hl > 4096 || 4 + hl >= buf.length) return;
+  let h;
+  try { h = JSON.parse(buf.toString('utf8', 4, 4 + hl)); } catch (_) { return; }
+  c.frames++; c.bytes += buf.length; c.lastFrame = Date.now(); c.w = h.w | 0; c.h = h.h | 0;
+  if (typeof h.cam === 'string') c.id = safeId(h.cam, c.id);
+  stats.frames_in++;
+  const out = frame(2, buf);
+  impaired('video', () => {
+    for (const o of clients) {
+      if (o.closed || !(o.role === 'operator' || (o.role === 'mission' && o.subVideo))) continue;
+      if (!wsSendRaw(o, out, true)) stats.frames_drop++;
+    }
+  });
+}
+
+// ---------------------------------------------------------------- UDP
+const linkSock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+const videoSock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+
+function udpSend(sock, addr, str) {
+  if (!addr) return;
+  try { sock.send(str, addr.port, addr.address, () => { }); } catch (_) { }
+}
+const sendLink = s => udpSend(linkSock, linkAddr, s);
+const sendVideo = s => udpSend(videoSock, videoAddr, s);
+
+function broadcast(str, droppable) {
+  const f = frame(1, Buffer.from(str));
+  for (const c of clients) if (c.role) wsSendRaw(c, f, droppable);
+}
+
+linkSock.on('message', (msg, rinfo) => {
+  try {
+    linkAddr = { address: rinfo.address, port: rinfo.port };
+    lastLink = Date.now();
+    const s = msg.toString('utf8').trim();
+    const sp = s.indexOf(' ');
+    const verb = sp < 0 ? s : s.slice(0, sp), rest = sp < 0 ? '' : s.slice(sp + 1);
+    switch (verb) {
+      case 'PING': {
+        const p = rest.split(' ');
+        udpSend(linkSock, linkAddr, `PONG ${p[0]} ${p[1] || 0}`);
+        break;
+      }
+      case 'TEL': {
+        const o = JSON.parse(rest);
+        if (!o || typeof o !== 'object') return;
+        stats.tel++;
+        lastTel = o;
+        if (o.lat && Number.isFinite(+o.lat.rtt)) rttMs = +o.lat.rtt;
+        broadcast(JSON.stringify(Object.assign({ type: 'tel' }, o)), true);
+        break;
+      }
+      case 'MAP': {
+        const o = JSON.parse(rest);
+        if (!o || typeof o !== 'object') return;
+        lastMap = JSON.stringify(Object.assign({ type: 'map' }, o));
+        broadcast(lastMap);
+        break;
+      }
+      case 'COV': {
+        const o = JSON.parse(rest);
+        if (!o || typeof o !== 'object' || !Array.isArray(o.v)) return;
+        lastCov = JSON.stringify(Object.assign({}, o, { type: 'cov' }));
+        broadcast(lastCov, true);
+        break;
+      }
+      case 'EVT': {
+        const o = JSON.parse(rest);
+        if (!o || typeof o !== 'object') return;
+        // tether-link re-sends its last few events after an SLM restart: de-duplicate.
+        const key = `${o.seq}:${o.hash}`;
+        if (evtSeen.has(key)) return;
+        evtSeen.add(key);
+        if (evtSeen.size > 1000) evtSeen.delete(evtSeen.values().next().value);
+        const str = JSON.stringify(Object.assign({}, o, { type: 'evt', etype: o.type }));
+        evts.push(str); if (evts.length > 1000) evts.shift();
+        broadcast(str);
+        log('EVT', o.type, o.detail || '');
+        break;
+      }
+      default: break; // HELLO etc: registration only
+    }
+  } catch (e) { /* malformed datagram: ignore */ }
+});
+
+videoSock.on('message', (msg, rinfo) => {
+  videoAddr = { address: rinfo.address, port: rinfo.port };
+  lastVideo = Date.now();
+});
+
+for (const [s, name, port] of [[linkSock, 'link', CFG.udpLink], [videoSock, 'video', CFG.udpVideo]]) {
+  s.on('error', e => log('!! udp', name, e.message));
+  s.bind(port, CFG.bind, () => log(`UDP ${name} listening on ${CFG.bind}:${port}`));
+}
+
+// ---------------------------------------------------------------- status
+let lastStatusT = Date.now();
+function statusObj() {
+  const now = Date.now();
+  const cams = [], ops = [];
+  for (const c of clients) {
+    if (c.role === 'camera') cams.push({ id: c.id, fps: +c.fps.toFixed(1), kbps: Math.round(c.kbps), w: c.w, h: c.h, age_ms: c.lastFrame ? now - c.lastFrame : null });
+    else if (c.role === 'operator') ops.push({ id: c.id, cmd_hz: Math.round(c.cmdHz), age_ms: c.lastCmd ? now - c.lastCmd : null });
+  }
+  return {
+    type: 'status', link_up: linkUp, video_up: videoUp, rtt_ms: rttMs, cameras: cams, operators: ops,
+    impair: Object.assign({}, impair), t: now,
+    mission_count: [...clients].filter(c => c.role === 'mission').length,
+    counters: Object.assign({}, stats),
+  };
+}
+function broadcastStatus() { broadcast(JSON.stringify(statusObj())); }
+
+setInterval(() => {
+  const now = Date.now(), dt = (now - lastStatusT) / 1000; lastStatusT = now;
+  for (const c of clients) {
+    if (c.role === 'camera') { c.fps = c.frames / dt; c.kbps = c.bytes * 8 / 1000 / dt; c.frames = 0; c.bytes = 0; }
+    if (c.role === 'operator') { c.cmdHz = c.cmds / dt; c.cmds = 0; }
+  }
+  const lu = now - lastLink < UP_TIMEOUT, vu = now - lastVideo < UP_TIMEOUT;
+  if (lu !== linkUp) log('link', lu ? 'UP' : 'DOWN', linkAddr ? linkAddr.address + ':' + linkAddr.port : '');
+  if (vu !== videoUp) log('video', vu ? 'UP' : 'DOWN', videoAddr ? videoAddr.address + ':' + videoAddr.port : '');
+  linkUp = lu; videoUp = vu;
+  if (!lu) rttMs = null;
+  broadcastStatus();
+}, 500);
+
+// WS keepalive
+setInterval(() => {
+  const now = Date.now();
+  for (const c of clients) {
+    if (now - c.lastPong > 45000) { closeClient(c, 1001); continue; }
+    wsSendRaw(c, frame(9, Buffer.from('k')));
+  }
+}, 15000);
+
+// ---------------------------------------------------------------- HTTP(S)
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.js': 'application/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.webmanifest': 'application/manifest+json',
+};
+function handler(req, res) {
+  try {
+    let u = decodeURIComponent((req.url || '/').split('?')[0]);
+    if (u === '/api/info') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ips: lanIPs().map(i => i.ip), httpsPort: CFG.httpsPort, httpPort: CFG.httpPort, t: Date.now() }));
+      return;
+    }
+    if (u === '/api/events') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end('[' + evts.join(',') + ']');
+      return;
+    }
+    if (u === '/api/report') {
+      const html = require('../tools/trip-report.js').buildReport({
+        events: evts.map(e => JSON.parse(e)), tel: lastTel, cov: lastCov ? JSON.parse(lastCov) : null,
+        map: lastMap ? JSON.parse(lastMap) : null, generatedAt: Date.now(),
+      });
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(html);
+      return;
+    }
+    if (u === '/') u = '/index.html';
+    const fp = path.normalize(path.join(PUBLIC, u));
+    if (!fp.startsWith(PUBLIC + path.sep) && fp !== PUBLIC) { res.writeHead(403); res.end('forbidden'); return; }
+    fs.readFile(fp, (err, data) => {
+      if (err) { res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('not found'); return; }
+      res.writeHead(200, { 'Content-Type': MIME[path.extname(fp)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
+      res.end(data);
+    });
+  } catch (e) { res.writeHead(400); res.end('bad request'); }
+}
+
+function listen(srv, port, label) {
+  srv.on('upgrade', (req, sock) => { try { handshake(req, sock); } catch (e) { sock.destroy(); } });
+  srv.on('clientError', (e, sock) => { try { sock.destroy(); } catch (_) { } });
+  srv.on('error', e => log('!! ' + label, e.code || e.message));
+  srv.listen(port, CFG.bind, () => log(`${label} listening on ${CFG.bind}:${port}`));
+}
+
+const ips = lanIPs();
+// Extra certificate names: --san 192.168.1.20,10.0.0.5, and when running in WSL2
+// the Windows LAN addresses (phones reach the station through station/lan-proxy.js).
+function extraSans() {
+  const out = String(arg('san', '')).split(',').map(x => x.trim()).filter(x => /^\d+\.\d+\.\d+\.\d+$/.test(x));
+  try {
+    if (/microsoft/i.test(fs.readFileSync('/proc/version', 'utf8'))) {
+      const r = cp.spawnSync('powershell.exe', ['-NoProfile', '-Command',
+        "Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -notmatch 'vEthernet|Loopback|WSL' -and $_.IPAddress -notlike '169.254*' } | ForEach-Object { $_.IPAddress }"],
+        { encoding: 'utf8', timeout: 8000 });
+      for (const ip of (r.stdout || '').split(/\s+/)) if (/^\d+\.\d+\.\d+\.\d+$/.test(ip)) out.push(ip);
+      if (out.length) log('WSL2: Windows LAN addresses ' + out.join(', ') + ' (run `node station/lan-proxy.js` on Windows, then use https://<windows-ip>:9443/)');
+    }
+  } catch (_) { /* not WSL */ }
+  return out;
+}
+listen(http.createServer(handler), CFG.httpPort, 'HTTP');
+const cert = ensureCert([...new Set(ips.map(i => i.ip).concat(extraSans()))]);
+if (cert) listen(https.createServer(cert, handler), CFG.httpsPort, 'HTTPS');
+
+setTimeout(() => {
+  const L = '='.repeat(66);
+  console.log('\n' + L);
+  console.log('  TETHER STATION');
+  console.log(L);
+  const hosts = ips.length ? ips.map(i => i.ip) : ['localhost'];
+  for (const h of hosts) {
+    console.log(`  [${(ips.find(i => i.ip === h) || { name: 'lo' }).name}]`);
+    if (cert) {
+      console.log(`    operator (iPad)  https://${h}:${CFG.httpsPort}/operator.html`);
+      console.log(`    camera  (phone)  https://${h}:${CFG.httpsPort}/camera.html`);
+      console.log(`    mission (TV)     https://${h}:${CFG.httpsPort}/mission.html`);
+    } else console.log(`    http://${h}:${CFG.httpPort}/   (no HTTPS: phone camera and tilt need it)`);
+  }
+  console.log(`  laptop (no cert prompt)  http://localhost:${CFG.httpPort}/`);
+  console.log(L);
+  console.log('  !! FIRST TIME ON EACH DEVICE: the certificate is self-signed.');
+  console.log('  !! Open the https:// URL, tap "Advanced" -> "Proceed / Visit this website".');
+  console.log('  !! Camera (getUserMedia) and tilt sensors only work over https or localhost.');
+  console.log(`  Vehicle UDP: link ${CFG.udpLink}, video ${CFG.udpVideo}   (impairment is REAL delay/loss, labeled "injected")`);
+  console.log(L + '\n');
+}, 300);

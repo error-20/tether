@@ -1,0 +1,513 @@
+/*
+ * Tether core: envelope math, vehicle model, world geometry, latency windows.
+ * Pure C99, no OS dependencies except clock_gettime. Unit tested on host and QNX.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include "tether.h"
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+/* ------------------------------------------------------------------ */
+void tether_profile_default(tether_profile_t *p)
+{
+    p->v_cap            = 80.0 / 3.6;  /* StVFernLV */
+    p->a_brake          = 4.5;         /* envelope assumes 4.5 m/s^2 (wet road margin) */
+    p->a_brake_max      = 8.0;
+    p->a_mrm            = 3.5;         /* comfortable, controlled */
+    p->a_accel_max      = 3.0;
+    p->d_margin         = 3.0;
+    p->cam_range        = 40.0;
+    p->lane_half_width  = 2.2;
+    p->t_camera_ms      = 40.0;
+    p->t_actuation_ms   = 50.0;
+    p->lat_mrm_ms       = 600.0;
+    p->lat_stale_ms     = 500.0;
+    p->cmd_stale_ms     = 300.0;
+    p->env_hb_timeout_ms= 50.0;
+    p->steer_max        = 0.55;
+    p->wheelbase        = 2.7;
+}
+
+uint64_t tether_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+uint64_t tether_wall_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
+const char *tether_mode_name(tether_mode_t m)
+{
+    switch (m) {
+    case MODE_DISARMED:  return "DISARMED";
+    case MODE_NORMAL:    return "NORMAL";
+    case MODE_LIMITED:   return "LIMITED";
+    case MODE_MRM:       return "MRM";
+    case MODE_SAFE_STOP: return "SAFE_STOP";
+    }
+    return "?";
+}
+
+const char *tether_src_name(tether_src_t s)
+{
+    switch (s) {
+    case SRC_NONE:     return "NONE";
+    case SRC_OPERATOR: return "OPERATOR";
+    case SRC_ENVELOPE: return "ENVELOPE";
+    case SRC_MRM:      return "MRM";
+    }
+    return "?";
+}
+
+const char *tether_mrm_reason_name(tether_mrm_reason_t r)
+{
+    switch (r) {
+    case MRM_NONE:          return "";
+    case MRM_LINK_LOSS:     return "link loss";
+    case MRM_LATENCY_HIGH:  return "latency above threshold";
+    case MRM_LATENCY_STALE: return "latency unknown";
+    case MRM_VIDEO_LOSS:    return "operator video lost";
+    case MRM_ENVELOPE_LOST: return "envelope controller lost";
+    case MRM_GEOFENCE:      return "left approved area";
+    case MRM_MANUAL:        return "operator requested";
+    case MRM_ENVELOPE_RESTART: return "envelope restarted while moving";
+    }
+    return "?";
+}
+
+/* ------------------------------------------------------------------ */
+/* World                                                               */
+/* ------------------------------------------------------------------ */
+
+void tether_world_default(tether_world_t *w)
+{
+    memset(w, 0, sizeof(*w));
+    /* Closed loop: rounded rectangle 300 x 160 m centred on the origin. */
+    const double hx = 150.0, hy = 80.0, r = 40.0;
+    const double cx[4] = {  hx - r, -hx + r, -hx + r,  hx - r };
+    const double cy[4] = {  hy - r,  hy - r, -hy + r, -hy + r };
+    const double a0[4] = { 0.0, M_PI / 2, M_PI, 3 * M_PI / 2 };
+    int n = 0;
+    for (int c = 0; c < 4; c++) {
+        for (int k = 0; k <= 8 && n < TETHER_MAX_POLY; k++) {
+            double a = a0[c] + (M_PI / 2) * k / 8.0;
+            w->road[n].x = cx[c] + r * cos(a);
+            w->road[n].y = cy[c] + r * sin(a);
+            n++;
+        }
+    }
+    w->n_road = n;
+    w->road_width = 7.0;
+
+    /* Approved operating area: covers the loop except the north-west corner,
+     * so driving there leaves the approved area (geofence demo). */
+    const tvec2_t fence[] = {
+        { 175, -105 }, { 175, 105 }, { -40, 105 }, { -40, 55 },
+        { -175, 55 }, { -175, -105 }
+    };
+    w->n_fence = (int)(sizeof(fence) / sizeof(fence[0]));
+    memcpy(w->fence, fence, sizeof(fence));
+
+    /* Obstacles on the right side of the lane (a small swerve passes them). The loop runs counter-clockwise: east side north-bound. */
+    w->n_obs = 3;
+    w->obs[0].x = 152.5; w->obs[0].y =  10.0; w->obs[0].r = 1.6; strcpy(w->obs[0].label, "parked van");
+    w->obs[1].x =  60.0; w->obs[1].y = -82.5; w->obs[1].r = 1.2; strcpy(w->obs[1].label, "cyclist");
+    w->obs[2].x =  40.0; w->obs[2].y =  82.5; w->obs[2].r = 1.8; strcpy(w->obs[2].label, "roadworks");
+
+    /* Start on the south straight heading east (+x). */
+    w->start_x = -60.0; w->start_y = -80.0; w->start_hdg = 0.0;
+}
+
+bool tether_point_in_poly(const tvec2_t *poly, int n, double x, double y)
+{
+    bool in = false;
+    for (int i = 0, j = n - 1; i < n; j = i++) {
+        if (((poly[i].y > y) != (poly[j].y > y)) &&
+            (x < (poly[j].x - poly[i].x) * (y - poly[i].y) / (poly[j].y - poly[i].y) + poly[i].x))
+            in = !in;
+    }
+    return in;
+}
+
+double tether_ray_poly(const tvec2_t *poly, int n, double x, double y, double hdg)
+{
+    double dx = cos(hdg), dy = sin(hdg), best = -1.0;
+    for (int i = 0, j = n - 1; i < n; j = i++) {
+        double ex = poly[i].x - poly[j].x, ey = poly[i].y - poly[j].y;
+        double den = dx * ey - dy * ex;
+        if (fabs(den) < 1e-12) continue;
+        double wx = poly[j].x - x, wy = poly[j].y - y;
+        double t = (wx * ey - wy * ex) / den;     /* along ray */
+        double u = (wx * dy - wy * dx) / den;     /* along edge */
+        if (t >= 0.0 && u >= 0.0 && u <= 1.0) {
+            if (best < 0.0 || t < best) best = t;
+        }
+    }
+    return best;
+}
+
+double tether_arc_obstacles(const tether_world_t *w, double x, double y, double hdg,
+                            double curvature, double footprint, double max_range)
+{
+    const double ds = 0.25;
+    for (double s = 0.0; s <= max_range; s += ds) {
+        for (int i = 0; i < w->n_obs; i++) {
+            double dx = w->obs[i].x - x, dy = w->obs[i].y - y, rr = w->obs[i].r + footprint;
+            if (dx * dx + dy * dy < rr * rr) return s;
+        }
+        x += cos(hdg) * ds;
+        y += sin(hdg) * ds;
+        hdg += curvature * ds;
+    }
+    return max_range;
+}
+
+double tether_ray_obstacles(const tether_world_t *w, double x, double y, double hdg,
+                            double half_width, double max_range)
+{
+    double dx = cos(hdg), dy = sin(hdg), best = max_range;
+    for (int i = 0; i < w->n_obs; i++) {
+        double rx = w->obs[i].x - x, ry = w->obs[i].y - y;
+        double along = rx * dx + ry * dy;
+        double lateral = fabs(-rx * dy + ry * dx);
+        if (along <= 0.0) continue;
+        if (lateral > half_width + w->obs[i].r) continue;
+        double d = along - w->obs[i].r;
+        if (d < 0.0) d = 0.0;
+        if (d < best) best = d;
+    }
+    return best;
+}
+
+int tether_world_contact(const tether_world_t *w, double x, double y, double car_r)
+{
+    for (int i = 0; i < w->n_obs; i++) {
+        double dx = w->obs[i].x - x, dy = w->obs[i].y - y;
+        if (dx * dx + dy * dy < (w->obs[i].r + car_r) * (w->obs[i].r + car_r)) return i;
+    }
+    return -1;
+}
+
+int tether_world_to_json(const tether_world_t *w, char *buf, size_t len)
+{
+    size_t o = 0;
+#define APP(...) do { int _k = snprintf(buf + o, o < len ? len - o : 0, __VA_ARGS__); \
+                      if (_k < 0) { return -1; } o += (size_t)_k; } while (0)
+    APP("{\"road\":[");
+    for (int i = 0; i < w->n_road; i++) APP("%s[%.1f,%.1f]", i ? "," : "", w->road[i].x, w->road[i].y);
+    APP("],\"road_width\":%.1f,\"closed\":true,\"fence\":[", w->road_width);
+    for (int i = 0; i < w->n_fence; i++) APP("%s[%.1f,%.1f]", i ? "," : "", w->fence[i].x, w->fence[i].y);
+    APP("],\"obstacles\":[");
+    for (int i = 0; i < w->n_obs; i++)
+        APP("%s{\"x\":%.1f,\"y\":%.1f,\"r\":%.1f,\"label\":\"%s\"}", i ? "," : "",
+            w->obs[i].x, w->obs[i].y, w->obs[i].r, w->obs[i].label);
+    APP("],\"start\":{\"x\":%.1f,\"y\":%.1f,\"hdg\":%.3f}}", w->start_x, w->start_y, w->start_hdg);
+#undef APP
+    return o < len ? (int)o : -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Vehicle model: kinematic bicycle with first-order actuator lag      */
+/* ------------------------------------------------------------------ */
+
+void tether_vehicle_init(tether_vstate_t *s, const tether_world_t *w)
+{
+    memset(s, 0, sizeof(*s));
+    s->x = w->start_x; s->y = w->start_y; s->hdg = w->start_hdg;
+}
+
+void tether_vehicle_step(tether_vstate_t *s, const tether_actuate_t *cmd,
+                         const tether_profile_t *p, double dt)
+{
+    double a_req = tether_clampd(cmd->accel, -p->a_brake_max, p->a_accel_max);
+    double st_req = tether_clampd(cmd->steer, -p->steer_max, p->steer_max);
+
+    /* actuator lag: tau 0.1 s for longitudinal, 0.15 s for steering */
+    s->a += (a_req - s->a) * tether_clampd(dt / 0.10, 0.0, 1.0);
+    s->steer += (st_req - s->steer) * tether_clampd(dt / 0.15, 0.0, 1.0);
+
+    /* rolling resistance + drag */
+    double a_eff = s->a - 0.15 - 0.0004 * s->v * s->v;
+    if (s->v <= 0.0 && a_eff < 0.0) a_eff = 0.0;
+
+    double v0 = s->v;
+    double v1 = v0 + a_eff * dt;
+    if (v1 < 0.0) v1 = 0.0;
+    double vm = 0.5 * (v0 + v1);
+
+    s->hdg += vm / p->wheelbase * tan(s->steer) * dt;
+    while (s->hdg >  M_PI) s->hdg -= 2 * M_PI;
+    while (s->hdg < -M_PI) s->hdg += 2 * M_PI;
+    s->x += vm * cos(s->hdg) * dt;
+    s->y += vm * sin(s->hdg) * dt;
+    s->odo += vm * dt;
+    s->v = v1;
+    s->hazard = cmd->hazard;
+    s->src = cmd->src;
+    s->t_ns += (uint64_t)(dt * 1e9);
+}
+
+/* ------------------------------------------------------------------ */
+/* Latency window                                                      */
+/* ------------------------------------------------------------------ */
+
+void tether_latwin_add(tether_latwin_t *w, double ms, uint64_t now_ns)
+{
+    if (ms < 0.0) ms = 0.0;
+    w->s[w->head] = (float)ms;
+    w->t_ns[w->head] = now_ns;
+    w->head = (w->head + 1) % TETHER_LAT_WIN;
+    if (w->count < TETHER_LAT_WIN) w->count++;
+    w->last_ns = now_ns;
+    w->total_samples++;
+}
+
+static int cmp_float(const void *a, const void *b)
+{
+    float x = *(const float *)a, y = *(const float *)b;
+    return (x > y) - (x < y);
+}
+
+#include <stdlib.h>
+int tether_latwin_stats(const tether_latwin_t *w, uint64_t now_ns, double horizon_ms,
+                        double *mean, double *p95, double *last)
+{
+    float tmp[TETHER_LAT_WIN];
+    int n = 0;
+    double sum = 0.0;
+    uint64_t horizon_ns = (uint64_t)(horizon_ms * 1e6);
+    for (int i = 0; i < w->count; i++) {
+        int idx = (w->head - 1 - i + TETHER_LAT_WIN) % TETHER_LAT_WIN;
+        if (now_ns - w->t_ns[idx] > horizon_ns) continue;
+        tmp[n++] = w->s[idx];
+        sum += w->s[idx];
+    }
+    if (last) *last = w->count ? w->s[(w->head - 1 + TETHER_LAT_WIN) % TETHER_LAT_WIN] : 0.0;
+    if (n == 0) { if (mean) *mean = 0; if (p95) *p95 = 0; return 0; }
+    qsort(tmp, (size_t)n, sizeof(float), cmp_float);
+    int k = (int)ceil(0.95 * n) - 1;
+    if (k < 0) k = 0;
+    if (mean) *mean = sum / n;
+    if (p95) *p95 = tmp[k];
+    return n;
+}
+
+double tether_latwin_trend(const tether_latwin_t *w, uint64_t now_ns, double horizon_ms)
+{
+    double sx = 0, sy = 0, sxx = 0, sxy = 0;
+    int n = 0;
+    uint64_t horizon_ns = (uint64_t)(horizon_ms * 1e6);
+    for (int i = 0; i < w->count; i++) {
+        int idx = (w->head - 1 - i + TETHER_LAT_WIN) % TETHER_LAT_WIN;
+        uint64_t age = now_ns - w->t_ns[idx];
+        if (age > horizon_ns) continue;
+        double x = -(double)age / 1e9;           /* seconds, now = 0 */
+        double y = w->s[idx];
+        sx += x; sy += y; sxx += x * x; sxy += x * y; n++;
+    }
+    if (n < 4) return 0.0;
+    double den = n * sxx - sx * sx;
+    if (den < 1e-9) return 0.0;
+    return (n * sxy - sx * sy) / den;
+}
+
+/* ------------------------------------------------------------------ */
+/* Connectivity map and anticipation                                   */
+/* ------------------------------------------------------------------ */
+
+static bool cov_cell(double x, double y, int *ix, int *iy)
+{
+    *ix = (int)floor((x - TETHER_COV_X0) / TETHER_COV_CELL);
+    *iy = (int)floor((y - TETHER_COV_Y0) / TETHER_COV_CELL);
+    return *ix >= 0 && *ix < TETHER_COV_W && *iy >= 0 && *iy < TETHER_COV_H;
+}
+
+void tether_cov_update(tether_covmap_t *m, double x, double y, double lat_ms)
+{
+    int ix, iy;
+    if (!cov_cell(x, y, &ix, &iy) || lat_ms <= 0) return;
+    if (lat_ms > 65000) lat_ms = 65000;
+    uint16_t *c = &m->ms[iy][ix];
+    if (*c == 0) { *c = (uint16_t)lat_ms; m->n_known++; }
+    else {
+        /* EWMA that rises fast and decays slowly: remember bad spots. */
+        double a = lat_ms > *c ? 0.05 : 0.002;   /* per 10 ms update */
+        double v = *c + a * (lat_ms - *c);
+        *c = (uint16_t)(v < 1 ? 1 : v);
+    }
+}
+
+double tether_cov_lookup(const tether_covmap_t *m, double x, double y)
+{
+    int ix, iy;
+    if (!cov_cell(x, y, &ix, &iy)) return 0.0;
+    return m->ms[iy][ix];
+}
+
+const char *tether_ant_name(tether_ant_t a)
+{
+    switch (a) {
+    case ANT_NONE:     return "";
+    case ANT_TREND:    return "trend";
+    case ANT_COVERAGE: return "coverage";
+    }
+    return "?";
+}
+
+void tether_anticipate(double total_ms, double trend_ms_s, const tether_covmap_t *m,
+                       const tether_vstate_t *s, tether_anticip_t *o)
+{
+    o->total = total_ms;
+    o->trend = trend_ms_s;
+    o->pred = total_ms + (trend_ms_s > 0 ? trend_ms_s * 0.5 : 0.0);
+    /* Where the car will be in ~2 s (5..40 m ahead): take the worst
+     * remembered cell along the way. */
+    double look = tether_clampd(s->v * 2.0, 5.0, 40.0), worst = 0.0;
+    if (m) {
+        for (double d = 5.0; d <= look + 1e-9; d += 5.0) {
+            double v = tether_cov_lookup(m, s->x + d * cos(s->hdg), s->y + d * sin(s->hdg));
+            if (v > worst) worst = v;
+        }
+    }
+    o->ahead = worst;
+    double used = total_ms, cap = total_ms + 400.0;
+    o->ant = ANT_NONE;
+    /* Anticipate only meaningful changes (> 30 ms) so noise does not flicker. */
+    if (o->pred > used + 30.0)  { used = o->pred;  o->ant = ANT_TREND; }
+    if (o->ahead > used + 30.0) { used = o->ahead; o->ant = ANT_COVERAGE; }
+    if (used > cap) used = cap;
+    o->used = used;
+}
+
+/* ------------------------------------------------------------------ */
+/* Envelope                                                            */
+/* ------------------------------------------------------------------ */
+
+double tether_vmax_for(double d_free, double t, double a)
+{
+    if (d_free <= 0.0 || a <= 0.0) return 0.0;
+    if (t < 0.0) t = 0.0;
+    return a * (-t + sqrt(t * t + 2.0 * d_free / a));
+}
+
+double tether_stop_dist(double v, double t, double a)
+{
+    return v * t + v * v / (2.0 * a);
+}
+
+void tether_envelope_compute(const tether_profile_t *p, const tether_world_t *w,
+                             const tether_vstate_t *s, double t_lat_s,
+                             tether_env_out_t *out)
+{
+    out->v_cap = p->v_cap;
+    out->d_cam = p->cam_range;
+    out->d_obs = tether_ray_obstacles(w, s->x, s->y, s->hdg, p->lane_half_width, p->cam_range * 2);
+    /* Also along the path the car is actually turning onto: a car steering back
+     * towards a parked van it has just swerved around must see the van early. */
+    double d_arc = tether_arc_obstacles(w, s->x, s->y, s->hdg, tan(s->steer) / p->wheelbase,
+                                        1.2, p->cam_range * 2);
+    if (d_arc < out->d_obs) out->d_obs = d_arc;
+    out->in_fence = tether_point_in_poly(w->fence, w->n_fence, s->x, s->y);
+    double df = out->in_fence ? tether_ray_poly(w->fence, w->n_fence, s->x, s->y, s->hdg) : 0.0;
+    out->d_fence = df < 0.0 ? 1e4 : df;
+
+    /* The operator can only react to what they can see: obstacles beyond
+     * camera range are unknown, so free space is bounded by the camera range. */
+    double d = out->d_cam;
+    if (out->d_obs < d)   d = out->d_obs;
+    if (out->d_fence < d) d = out->d_fence;
+    double d_hazard = d;
+    d -= p->d_margin;
+    if (d < 0.0) d = 0.0;
+    out->d_free = d;
+    out->t_lat_s = t_lat_s;
+
+    double v = tether_vmax_for(d, t_lat_s, p->a_brake);
+    /* Creep: inside the margin the operator may still edge forward (e.g. to
+     * steer around a parked car) at walking pace, but only as long as the
+     * car body (1.0 m footprint) can stop 0.5 m short of the hazard under the full latency. */
+    double raw = d_hazard - 1.5;   /* 1.0 m car footprint + 0.5 m */
+    if (raw > 0.0) {
+        double vc = tether_vmax_for(raw, t_lat_s, p->a_brake);
+        if (vc > 0.8) vc = 0.8;
+        if (vc > v) v = vc;
+    }
+    if (v > p->v_cap) v = p->v_cap;
+    out->v_max = v;
+}
+
+void tether_envelope_clamp(const tether_profile_t *p, const tether_vstate_t *s,
+                           const tether_opcmd_t *op, tether_env_out_t *env,
+                           tether_actuate_t *act)
+{
+    double thr = tether_clampd(op->throttle, 0.0, 1.0);
+    double brk = tether_clampd(op->brake, 0.0, 1.0);
+    double a_op = thr * p->a_accel_max - brk * p->a_brake_max;
+
+    /* Speed-dependent steering limit keeps lateral acceleration below ~4 m/s^2. */
+    double st_lim = p->steer_max;
+    if (s->v > 1.0) {
+        double lim = atan(4.0 * p->wheelbase / (s->v * s->v));
+        if (lim < st_lim) st_lim = lim;
+    }
+    /* Protocol: operator steer -1 = full left. Vehicle: positive wheel angle
+     * turns counter-clockwise (left). Hence the sign flip. */
+    act->steer = -tether_clampd(op->steer, -1.0, 1.0) * st_lim;
+    act->hazard = false;
+
+    /* Longitudinal envelope. Below v_max: a P-controller on (v_max - v) limits
+     * acceleration so the car settles at v_max. Above v_max: the envelope brakes
+     * on its own. It acts on board, so its reaction time is the local actuation
+     * delay, not the operator's network latency: it brings the car to a stop
+     * within the free space using at least the deceleration that requires
+     * (up to the physical limit). The planning deceleration a_brake is lower
+     * than a_brake_max, which is the margin.
+     * The controller aims 0.6 m/s (about 2 km/h) under v_max: while v_max falls
+     * at up to a_brake (approaching a hazard) the car follows through ~150 ms
+     * of actuation lag, and this offset absorbs that lag below the limit instead
+     * of above it (found by the impairment matrix, docs/RESULTS.md). */
+    double v_target = env->v_max - 0.6;
+    if (v_target < 0.0) v_target = 0.0;
+    double err = v_target - s->v;
+    double a_lim;
+    if (err >= 0.0) {
+        a_lim = tether_clampd(1.5 * err, 0.0, p->a_accel_max);
+    } else {
+        double d_left = env->d_free - s->v * (p->t_actuation_ms / 1000.0);
+        double a_need = d_left > 0.2 ? s->v * s->v / (2.0 * d_left) : p->a_brake_max;
+        double a_p = -4.0 * err;   /* 0.5 m/s over -> 2 m/s^2: back under v_max within ~0.3 s */
+        a_lim = -tether_clampd(a_need > a_p ? a_need : a_p, 0.0, p->a_brake_max);
+    }
+
+    if (a_op > a_lim + 1e-9) {
+        act->accel = a_lim;
+        act->src = SRC_ENVELOPE;
+        env->clamped = true;
+    } else {
+        act->accel = a_op;
+        act->src = SRC_OPERATOR;
+        env->clamped = false;
+    }
+}
+
+void tether_mrm_command(const tether_profile_t *p, const tether_vstate_t *s,
+                        tether_actuate_t *act)
+{
+    act->accel = s->v > 0.05 ? -p->a_mrm : -1.0;  /* hold at standstill */
+    act->steer = s->steer * 0.9;                   /* ease steering back to straight */
+    act->hazard = true;
+    act->src = SRC_MRM;
+}

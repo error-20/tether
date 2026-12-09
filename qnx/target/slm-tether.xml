@@ -1,0 +1,90 @@
+<!--
+  Tether process set, launched and monitored by QNX SLM (System Launch and Monitor).
+  Every component has <SLM:repair>restart</SLM:repair>: if a process dies
+  (crash, or `slay -9 tether-video` in the demo) SLM restarts it, while the
+  MRM executor stops the car independently.
+
+  Identities (uid = gid):
+    1101 tether_ctl  envelope + mrm      the only uid the vehicle accepts actuator commands from
+    1102 tether_net  link + video        network facing
+    1103 tether_svc  recorder, latency, vehicle
+  MRM watchdog: -t 150 (ms) is the profile for QEMU on a shared laptop, where the
+  whole guest runs under nested virtualisation and the host can deschedule its
+  vCPUs. The compiled-in default (50 ms) is for real hardware.
+  Dependencies are stateless: they order start-up only. A restart of one
+  process does not restart the others; every process reconnects on its own.
+  Each process takes its privileged resources (name_attach / resmgr_attach,
+  priorities, runmask, mlockall) as root and then drops to its uid with -U.
+
+  SPDX-License-Identifier: Apache-2.0
+-->
+<SLM:system>
+
+  <SLM:component name="tether-recorder">
+    <SLM:command>/data/tether/bin/tether-recorder</SLM:command>
+    <SLM:args>-f /data/tether/log/events.log -U 1103</SLM:args>
+    <SLM:stdout>/data/tether/log/recorder.out</SLM:stdout>
+    <SLM:stderr>/data/tether/log/recorder.out</SLM:stderr>
+    <SLM:waitfor wait="pathname">/dev/name/local/tether/recorder</SLM:waitfor>
+    <SLM:repair>restart</SLM:repair>
+  </SLM:component>
+
+  <SLM:component name="tether-latency">
+    <SLM:command>/data/tether/bin/tether-latency</SLM:command>
+    <SLM:args>-U 1103</SLM:args>
+    <SLM:stdout>/data/tether/log/latency.out</SLM:stdout>
+    <SLM:stderr>/data/tether/log/latency.out</SLM:stderr>
+    <SLM:waitfor wait="pathname">/dev/tether/latency</SLM:waitfor>
+    <SLM:repair>restart</SLM:repair>
+  </SLM:component>
+
+  <SLM:component name="tether-vehicle">
+    <SLM:command>/data/tether/bin/tether-vehicle</SLM:command>
+    <SLM:args>-U 1103 -e /data/tether/esp32.conf</SLM:args>
+    <SLM:stdout>/data/tether/log/vehicle.out</SLM:stdout>
+    <SLM:stderr>/data/tether/log/vehicle.out</SLM:stderr>
+    <SLM:waitfor wait="pathname">/dev/name/local/tether/vehicle</SLM:waitfor>
+    <SLM:repair>restart</SLM:repair>
+  </SLM:component>
+
+  <SLM:component name="tether-mrm">
+    <SLM:depend state="stateless">tether-vehicle</SLM:depend>
+    <SLM:depend state="stateless">tether-recorder</SLM:depend>
+    <SLM:command>/data/tether/bin/tether-mrm</SLM:command>
+    <SLM:args>-U 1101 -p 55 -m 0x2 -t 150</SLM:args>
+    <SLM:stdout>/data/tether/log/mrm.out</SLM:stdout>
+    <SLM:stderr>/data/tether/log/mrm.out</SLM:stderr>
+    <SLM:waitfor wait="pathname">/dev/name/local/tether/mrm</SLM:waitfor>
+    <SLM:repair>restart</SLM:repair>
+  </SLM:component>
+
+  <SLM:component name="tether-envelope">
+    <SLM:depend state="stateless">tether-mrm</SLM:depend>
+    <SLM:depend state="stateless">tether-latency</SLM:depend>
+    <SLM:command>/data/tether/bin/tether-envelope</SLM:command>
+    <SLM:args>-U 1101 -p 50 -m 0x2</SLM:args>
+    <SLM:stdout>/data/tether/log/envelope.out</SLM:stdout>
+    <SLM:stderr>/data/tether/log/envelope.out</SLM:stderr>
+    <SLM:waitfor wait="pathname">/dev/name/local/tether/envelope</SLM:waitfor>
+    <SLM:repair>restart</SLM:repair>
+  </SLM:component>
+
+  <SLM:component name="tether-link">
+    <SLM:depend state="stateless">tether-envelope</SLM:depend>
+    <SLM:command>/data/tether/bin/tether-link</SLM:command>
+    <SLM:args>-s /data/tether/station.conf -U 1102</SLM:args>
+    <SLM:stdout>/data/tether/log/link.out</SLM:stdout>
+    <SLM:stderr>/data/tether/log/link.out</SLM:stderr>
+    <SLM:repair>restart</SLM:repair>
+  </SLM:component>
+
+  <SLM:component name="tether-video">
+    <SLM:depend state="stateless">tether-latency</SLM:depend>
+    <SLM:command>/data/tether/bin/tether-video</SLM:command>
+    <SLM:args>-s /data/tether/station.conf -U 1102</SLM:args>
+    <SLM:stdout>/data/tether/log/video.out</SLM:stdout>
+    <SLM:stderr>/data/tether/log/video.out</SLM:stderr>
+    <SLM:repair>restart</SLM:repair>
+  </SLM:component>
+
+</SLM:system>
