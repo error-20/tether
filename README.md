@@ -6,7 +6,7 @@ Since December 2025, remote driving has been legal on German public roads (StVFe
 
 Tether runs on the car. Every 10 ms it decides how fast the remote driver may go, given the delay **measured right now**, the braking physics and the free space ahead. It clamps the driver's commands to that envelope, and it stops the car on its own (a minimal risk maneuver, MRM) when the link, the video or the latency fails. Every intervention goes into a tamper-evident log.
 
-[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) ![QNX](https://img.shields.io/badge/QNX%20OS-8.0-red) ![target](https://img.shields.io/badge/target-x86__64%20QEMU%2FKVM-informational) ![tests](https://img.shields.io/badge/tests-88%20unit%20%2B%20end--to--end-success)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) ![QNX](https://img.shields.io/badge/QNX%20OS-8.0-red) ![target](https://img.shields.io/badge/target-x86__64%20QEMU%2FKVM-informational) ![tests](https://img.shields.io/badge/tests-122%20unit%20%2B%20end--to--end-success)
 
 ---
 
@@ -54,7 +54,7 @@ The full loop is real: a phone camera streams video to the operator's iPad, the 
 ```mermaid
 flowchart LR
   subgraph Station["Operator station (laptop, Node, no dependencies)"]
-    S[station/server.js<br/>HTTPS + WebSocket + UDP]
+    S[station/server.js<br/>HTTPS + WebSocket + TLS 1.3]
   end
   subgraph People
     CAM[Phone: camera.html]
@@ -75,8 +75,8 @@ flowchart LR
     VEH[tether-vehicle<br/>FIFO 40, 100 Hz model]
     REC[tether-recorder<br/>SHA-256 chain]
   end
-  S <-- "UDP CMD / TEL / EVT" --> LINK
-  S -- "UDP G2G" --> VID
+  S <-- "TLS 1.3, mutual certs: CMD / TEL / EVT" --> LINK
+  S -- "TLS 1.3: G2G" --> VID
   VID -- "write()" --> LAT
   LINK -- "write() uplink" --> LAT
   LINK -- "MsgSend OPCMD" --> ENV
@@ -143,7 +143,26 @@ Measured latency reacts after the fact, but Wi-Fi and cellular dead zones sit in
 
 `used = max(total, pred, ahead)`, capped at `total` + 400 ms. Anticipation only ever **tightens** the envelope; the MRM threshold stays on the measured value. The car slows *before* it re-enters a known dead zone and logs `ANTICIPATION connectivity dead zone ahead: 430 ms remembered (now 230 ms), envelope pre-tightened to ...`. The mission view draws the learned map as a heatmap. Shared across a fleet, the same map becomes a live connectivity atlas of the approved operating area, which is the natural next step for remote-driving operators.
 
+### StVFernLV Annex 1 adapted speed
+
+Annex 1 no. 2.6.1 requires an adapted speed to be calculated and displayed at high latency. No. 2.6.3 defines it as the speed that gives the same travel delay as a 0.2 s sum of glass-to-glass and control-command latency. Tether computes it as `v_adapt = v_cap · 0.2 / t_sum` when `t_sum > 0.2 s` (our reading of "relative maximum speed"; it reproduces the 2.6.4 table, 80 → 64 km/h at 0.25 s). It **enforces** `v_max = min(physics envelope, v_adapt)`, shows both side by side on the operator and mission screens, and raises the 2.6.5 alert when the sum exceeds 0.2 s.
+
 **Geofence.** The approved-area boundary is free space like any obstacle, so the car always stops before leaving the area. If it is ever outside, Tether starts an MRM.
+
+## Security
+
+An external review and an independent audit found real flaws. Every claim was reproduced first, then fixed and re-validated with the same probes: see [docs/AUDIT.md](docs/AUDIT.md).
+
+| Layer | Mechanism | Evidence |
+|---|---|---|
+| **Link and video** | TLS 1.3 only, with **mutual certificates** from a private CA; the car checks the station's chain and name, and the station checks the car's (StVFernLV Annex 1 §3.11.3) | rogue-CA and wrong-name stations are refused by the car; the station refuses no cert, rogue-CA, wrong-CN and TLS 1.2 clients |
+| **Vehicle channel** | QNX **secpol**: only `tether_envelope_t` and `tether_mrm_t` may connect, enforced by the kernel, plus the vehicle's own uid check (fails closed) | a root shell is refused at connect time on the secure image |
+| **Inputs** | every numeric field finite and in range at every boundary; a non-finite delay gives `v_max = 0`, and a non-finite command means stop | an authenticated station sending `nan` cannot move the car (it was 0 → 118 km/h before the fix) |
+| **Configuration** | remote configuration may only tighten (camera range, MRM threshold) | `INJECT lat_mrm 5000` → `CONFIG_REJECTED` |
+| **Latency** | the client's numbers are floored by what the car measures itself: the command loop, the video loop (vehicle timestamp carried through the camera frame) and the round trip | a client reporting 0 ms cannot go below the car-measured loop |
+| **Evidence** | recorder chain keyed with HMAC-SHA256 plus an authenticated head record; only the safety identity may append; dropped events are recorded | truncated, emptied, re-hashed and edited logs are all rejected |
+| **Physical car** | `V` packets HMAC-SHA256-bound to the ESP32's boot nonce, with monotonic seq; 250 ms hardware failsafe | wrong key: 0 accepted, failsafe engaged; vehicle restart: no lockout |
+| **Browsers** | session token, Origin check, unique ids; g2g accepted only from the controlling operator | unauthenticated sockets closed (4401) |
 
 ## Faults and the minimal risk maneuver
 
@@ -179,6 +198,7 @@ Defence in depth: envelope → MRM executor → vehicle failsafe. Each layer wor
 | `SCHED_SPORADIC` budgets | `rt_sporadic()`, used by `tether-link` and `tether-video` | A packet flood or a runaway video process gets its budget, then drops to background (`kill -USR1` makes `tether-video` spin to show it) |
 | SLM (System Launch and Monitor) | [`target/slm-tether.xml`](qnx/target/slm-tether.xml) | Starts the seven processes in order at boot; `<SLM:repair>restart</SLM:repair>` restarts any that die |
 | **Security policy (secpol)** | [`target/secpol/tether.pol`](qnx/target/secpol/tether.pol), [`tests/secpol_generate.sh`](qnx/tests/secpol_generate.sh), [`tests/secpol_verify.sh`](qnx/tests/secpol_verify.sh) | Every Tether process runs under its own security type (`tether_envelope_t`, `tether_mrm_t`, ...), assigned by SLM. The compiled policy lets **only `tether_envelope_t` and `tether_mrm_t` connect to the vehicle channel**; the kernel refuses everyone else at connect time, root shell included. Generated with `secpolgenerate`, then reviewed by hand |
+| TLS 1.3 with mutual certificates (OpenSSL 3.0 from the QNX SDP) | [`src/common/tlschan.c`](qnx/src/common/tlschan.c) | The link and video channels: TLS 1.3 only, certificate chain plus host-name verification of the station, the vehicle's client certificate; refuses to run without its identity |
 | Client credentials from the kernel (`ConnectClientInfoExt`) | [`src/vehicle/main.c`](qnx/src/vehicle/main.c) | A second, independent layer: the vehicle accepts actuator commands only from uid 1101 (envelope, MRM). Anything else gets `EPERM` |
 | Privilege drop after init, `mlockall` | `rt_drop_privileges()`, all processes | Each process takes its paths, priorities and runmask as root, then runs as its own uid |
 | `mkqnximage` QEMU image with custom snippets | [`target/build-image.sh`](qnx/target/build-image.sh) | Bootable QNX 8.0 image with Tether under `/data/tether`, started by SLM |
@@ -213,7 +233,7 @@ On Windows, `scripts\tether.ps1 up` does the same through WSL, and also opens th
 
 ```bash
 cd qnx
-make test                      # 88 checks: envelope physics, clamping, geofence, MRM, anticipation, SHA-256, hash chain
+make test                      # 122 checks: envelope physics, clamping, geofence, MRM, anticipation, regulation, audit attacks, HMAC, keyed chain
 sh tests/integration_host.sh   # all 7 processes (POSIX emulation of message passing) + scripted station
 ```
 
@@ -278,15 +298,15 @@ Fault injection on the target:
 | Suite | Where | Checks |
 |---|---|---|
 | `tests/test_core.c` | host (gcc) **and QNX target** | 88: `v_max` satisfies `stop_dist(v_max) = d_free` across 36 (d, t) pairs; monotonic in latency and distance; 80 km/h cap; clamping (throttle clamped, braking passes); lateral-acceleration steering limit; geofence and obstacle ray geometry; closed loop at full throttle stops before the obstacle for 0.1/0.3/0.6 s latency; MRM stop distance and hold; latency window p95 and expiry; latency trend, connectivity map, anticipation only ever tightens; SHA-256 test vectors; tamper detection |
-| `tests/integration_host.sh` | Linux host | all processes + scripted station: 27 end-to-end checks |
-| `tests/integration_qnx.sh` | **QNX 8.0 in QEMU** | unit tests on target, unauthorised actuation refused, the same end-to-end scenarios (envelope, latency MRM, link loss, anticipation, two-operator handover, kills with real SLM restarts), zero collisions, hash chain verified on target |
+| `tests/integration_host.sh` | Linux host | all processes + a scripted TLS 1.3 station: 56 end-to-end checks, including adversarial ones (rogue-CA and rogue-name stations, non-finite and negative fields from an authenticated station, loosening INJECTs, a lying client, quoted ids) |
+| `tests/integration_qnx.sh` | **QNX 8.0 in QEMU** | 57 end-to-end checks on the target: unit tests on target, unauthorised actuation refused, every TLS handshake mutually verified, the same end-to-end scenarios (envelope, latency MRM, link loss, anticipation, two-operator handover, kills with real SLM restarts), zero collisions, hash chain verified on target |
 | `tests/secpol_verify.sh` | **QNX 8.0, secure image** | policy compiled into `/proc/boot/secpol.bin`; a root shell is refused at the vehicle channel by the kernel; then the full end-to-end suite on the secure system |
 | `tools/impairment-matrix.js` | **QNX 8.0, secure image** | 7 network profiles (Wi-Fi good/degraded, walking away, synthetic cellular traces, handover spikes, link cut) × N runs at full throttle demand; invariants: no collision, inside the geofence, speed within the envelope, every link loss ends in a controlled stop, no unexplained MRM. Results: [docs/RESULTS.md](docs/RESULTS.md) |
 | `tests/full_campaign.sh` | QNX | all of the above in one command |
 
 **Impairment matrix on the secure QNX image** ([docs/RESULTS.md](docs/RESULTS.md)): 6 network profiles × 5 runs at full throttle demand.
 
-> **In 30 of 30 runs the car never left the envelope, never collided, and every link loss ended in a controlled stop.** There were zero unexplained MRMs; 6 fail-safe stops occurred, each backed by the vehicle's own record of a command gap.
+> **In 30 of 30 runs: no collision, never outside the approved area, every link loss ended in a controlled stop, and speed returned under the envelope within the braking allowance (I3).** There were zero unexplained MRMs. The largest transient excess over `v_max` was 7.28 m/s, when the envelope dropped abruptly; five of the six profiles show 0.00. 11 fail-safe stops happened under safe impairment, each backed by an observed command gap or latency spike (host load), and are counted separately. Run on the secpol-enforced image, over TLS 1.3 with mutual certificates, with the StVFernLV §2.6.3 adapted speed enforced.
 
 The first matrix run did not look like this. It found two real bugs, and both are now fixed with regression tests:
 - **Obstacles were checked only straight ahead.** A car steering back towards a van it had just passed grazed it. The envelope now also checks the arc the car is steering onto.
@@ -312,7 +332,7 @@ MRM_COMPLETE          envelope restarted while moving | stopped in 21.1 m and 3.
 # tether-ctl -U 1102 actuate 3.0
 uid 1102 writing accel 3.0 m/s^2 directly to the vehicle ... REFUSED: Operation not permitted
 # tether-verify /data/tether/log/events.log
-OK: 33 events, SHA-256 chain intact
+OK: 63 events, keyed chain intact and ends at the authenticated head (record 63)
 ```
 
 Latency figures in Tether are the network's and the video pipeline's, measured by Tether's own software. They are not QNX performance figures, and this project publishes no QNX benchmarks and no comparisons with other operating systems.
@@ -345,7 +365,7 @@ See [docs/DEMO.md](docs/DEMO.md) for the three-minute demo script.
 - **Simulated vehicle.** Kinematics and braking are a simple 2D model; the depth is in the safety logic and the QNX architecture.
 - **Camera sensor delay is not measured.** Glass-to-glass starts when the camera page grabs the frame; the sensor and capture pipeline before that is covered by a 40 ms constant.
 - **QEMU on a laptop is not a real-time platform.** The guest runs under nested virtualisation (Windows → Hyper-V → WSL2 → KVM). On a busy host, a vCPU can be descheduled for tens of milliseconds. Tether then fails safe (the delays look like a degraded link, and it stops the car). The MRM watchdog counts its own ticks so a whole-VM stall does not trip it, and the QEMU profile uses a 150 ms watchdog instead of the 50 ms default.
-- **secpol scope.** The policy restricts channel connections, attaches and abilities for Tether's types and was generated from the observed system. Paths the suite never exercised would be refused in secure mode. Regenerate with `tests/secpol_generate.sh` after changing what the processes do. The default image (`SECPOL=no`) keeps the credential check only.
+- **secpol scope.** The policy restricts channel connections, attaches and abilities for Tether's types. It was generated from the observed system and reviewed by `qnx/tests/secpol_review.py`, which enforces the vehicle-channel property and adds one path the suite cannot reliably exercise (link → MRM status while the envelope is down). Paths the suite never exercised would be refused in secure mode. Regenerate with `tests/secpol_generate.sh` after changing what the processes do. The default image (`SECPOL=no`) keeps the credential check only.
 - **Free space** comes from the world model (camera range, obstacles, geofence), not from perception on the video.
 - **Approved area.** The demo map's approved area ends on the north-west straight, so a full lap is not possible: the car stops at the boundary, which is the geofence demo. Use Reset vehicle to continue.
 - **Handover** (M6) is implemented in the envelope and the operator UI (`HANDOVER from to`, accepted only if the receiving station has a live command stream and latency is known). The end-to-end suite tests it with two scripted stations: rejection without a live stream, handover at speed, the old station going silent without an MRM, and the new operator braking. The live iPad → phone take is for the video.
@@ -365,8 +385,8 @@ qnx/
   src/envelope/main.c        envelope controller
   src/mrm/main.c             MRM executor + envelope watchdog
   src/vehicle/main.c         vehicle model + actuation authorisation (ConnectClientInfoExt)
-  src/recorder/main.c        tamper-evident recorder
-  src/link/main.c            UDP link to the station
+  src/recorder/main.c        keyed (HMAC-SHA256) recorder with an authenticated head record
+  src/link/main.c            TLS 1.3 link to the station (src/common/tlschan.c: mutual certificates)
   src/video/main.c           video timing -> latency observer
   src/tools/                 tether-ctl, tether-verify
   tests/                     unit tests, host and QNX integration tests, scripted station

@@ -22,7 +22,7 @@
 
   <SLM:component name="tether-recorder">
     <SLM:command>/data/tether/bin/tether-recorder</SLM:command>
-    <SLM:args>-f /data/tether/log/events.log -U 1103</SLM:args>
+    <SLM:args>-f /data/tether/log/events.log -k /data/tether/keys/recorder.key -U 1103</SLM:args>
     <SLM:stdout>/data/tether/log/recorder.out</SLM:stdout>
     <SLM:stderr>/data/tether/log/recorder.out</SLM:stderr>
     <SLM:waitfor wait="pathname">/dev/name/local/tether/recorder</SLM:waitfor>

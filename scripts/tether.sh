@@ -10,7 +10,7 @@
 #   scripts/tether.sh down      stop the VM and the station started by this script
 #
 # Environment: HTTP_PORT (8090), HTTPS_PORT (8443), SSH_PORT (2240), VM (~/tether-vm), QNX_SDP (~/qnx800).
-# Only the VM from $VM/output/qemu.pid is ever stopped; other QEMU VMs are never touched.
+# Only the VM from $VM/qemu.pid is ever stopped; other QEMU VMs are never touched.
 # SPDX-License-Identifier: Apache-2.0
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -35,11 +35,21 @@ load_sdp() {
   source "$QNX_SDP/qnxsdp-env.sh" > /dev/null
 }
 
-vm_running() { [ -f "$VM/output/qemu.pid" ] && kill -0 "$(cat "$VM/output/qemu.pid")" 2>/dev/null; }
+vm_running() { [ -f "$VM/qemu.pid" ] && kill -0 "$(cat "$VM/qemu.pid")" 2>/dev/null; }
 target_ready() { "$SSH" 'test -e /dev/name/local/tether/envelope' >/dev/null 2>&1; }
 station_up() { curl -s -m 2 -o /dev/null "http://localhost:$HTTP_PORT/"; }
 
+# Station and vehicle authenticate each other with TLS 1.3 certificates (docs/PROTOCOL.md 5.1): <repo>/pki, created once
+# by scripts/gen-pki.sh (never overwritten) and copied into the image by build-image.sh.
+ensure_pki() {
+  if [ ! -d "$ROOT/pki" ] || [ ! -s "$ROOT/pki/ca.crt" ]; then
+    say "creating the PKI (scripts/gen-pki.sh)"
+    sh "$ROOT/scripts/gen-pki.sh" "$ROOT/pki" || die "could not create $ROOT/pki"
+  fi
+}
+
 build() {
+  ensure_pki
   load_sdp
   say "building for QNX (make qnx)"
   make -C "$QNX" qnx 2>&1 | grep -E 'error|warning' ; [ "${PIPESTATUS[0]}" -eq 0 ] || die "QNX build failed"
@@ -57,7 +67,7 @@ build() {
 }
 
 boot() {
-  if vm_running; then say "VM already running (pid $(cat "$VM/output/qemu.pid"))"
+  if vm_running; then say "VM already running (pid $(cat "$VM/qemu.pid"))"
   else
     say "booting the QNX VM headless (ssh port $SSH_PORT)"
     ( cd "$QNX" && HEADLESS=1 ./target/run-qemu.sh "$VM" ) || die "could not start QEMU"
@@ -74,10 +84,12 @@ urls() {
   ips="$(hostname -I 2>/dev/null)"
   echo
   say "station URLs (self-signed certificate: accept it once per device)"
-  echo "    laptop, no cert prompt   http://localhost:$HTTP_PORT/"
-  echo "    mission (TV)             https://localhost:$HTTPS_PORT/mission.html"
-  echo "    operator (iPad)          https://<windows-lan-ip>:9443/operator.html   (through the proxy below)"
-  echo "    camera (phone)           https://<windows-lan-ip>:9443/camera.html"
+  local k=""; [ -s "$ROOT/station/.token" ] && k="?k=$(cat "$ROOT/station/.token")"
+  echo "    every page needs the session token: use the URLs the station prints (they end in ?k=<token>; also in station/.token)"
+  echo "    laptop, no cert prompt   http://localhost:$HTTP_PORT/$k"
+  echo "    mission (TV)             https://localhost:$HTTPS_PORT/mission.html<?k=token>"
+  echo "    operator (iPad)          https://<windows-lan-ip>:9443/operator.html<?k=token>   (through the proxy below)"
+  echo "    camera (phone)           https://<windows-lan-ip>:9443/camera.html<?k=token>"
   echo "    phones/iPad on Wi-Fi need the Windows-side proxy:  node station/lan-proxy.js   (or scripts\\tether.ps1 up)"
   for ip in $ips; do echo "    WSL address              https://$ip:$HTTPS_PORT/ (reachable from Windows only)"; done
   echo "    hands-free demo          node tools/autodrive.js --url ws://localhost:$HTTP_PORT/ws --scenario demo"
@@ -88,7 +100,7 @@ start_station_bg() {
   if station_up; then say "a station already answers on :$HTTP_PORT, reusing it"; return 0; fi
   say "starting the station in the background (log $STATION_LOG)"
   : > "$STATION_LOG"
-  ( cd "$ROOT" && nohup setsid node station/server.js --http-port "$HTTP_PORT" --https-port "$HTTPS_PORT" > "$STATION_LOG" 2>&1 & echo $! > "$PIDFILE" )
+  ( cd "$ROOT" && nohup setsid node station/server.js --http-port "$HTTP_PORT" --https-port "$HTTPS_PORT" --pki "$ROOT/pki" > "$STATION_LOG" 2>&1 & echo $! > "$PIDFILE" )
   local i
   for i in $(seq 1 20); do station_up && return 0; sleep 0.5; done
   tail -5 "$STATION_LOG"; die "station did not start"
@@ -104,7 +116,7 @@ cmd_up() {
   say "running the station in the foreground (Ctrl-C stops it; the VM keeps running, 'tether.sh down' stops it)"
   cd "$ROOT" || exit 1
   echo $$ > "$PIDFILE"
-  exec node station/server.js --http-port "$HTTP_PORT" --https-port "$HTTPS_PORT"
+  exec node station/server.js --http-port "$HTTP_PORT" --https-port "$HTTPS_PORT" --pki "$ROOT/pki"
 }
 
 cmd_demo() {
@@ -128,11 +140,11 @@ cmd_test() {
   sh "$QNX/tests/integration_host.sh" || rc=1
   if [ "$qnx_stage" = 1 ]; then
     if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
-      say "stopping the station started by this script (the QNX test needs UDP 47000/47001)"
+      say "stopping the station started by this script (the QNX test needs TCP 47000/47001)"
       kill "$(cat "$PIDFILE")" 2>/dev/null; rm -f "$PIDFILE"; sleep 1
     fi
-    if ss -lun 2>/dev/null | grep -qE ':(47000|47001)\b'; then
-      warn "UDP 47000/47001 are in use (a station is running): skipping the QNX end-to-end run. Stop it and rerun, or use --no-qnx."
+    if ss -ltn 2>/dev/null | grep -qE ':(47000|47001)\b'; then
+      warn "TCP 47000/47001 are in use (a station is running): skipping the QNX end-to-end run. Stop it and rerun, or use --no-qnx."
       rc=1
     else
       say "QNX end-to-end test (rebuilds the image, reboots the VM)"
@@ -145,10 +157,12 @@ cmd_test() {
 }
 
 cmd_status() {
-  vm_running || warn "VM not running (no $VM/output/qemu.pid)"
+  vm_running || warn "VM not running (no $VM/qemu.pid)"
   "$QNX/target/qnx-run.sh" "$QNX/target/qnx-status.sh"
 }
 
+# keyed verification on the target (docs/PROTOCOL.md 4.6): chain + authenticated head (detects truncation and rehashing).
+# tether-verify defaults: key /data/tether/keys/recorder.key, head <log>.head
 cmd_verify() { "$SSH" '/data/tether/bin/tether-verify /data/tether/log/events.log'; }
 
 cmd_report() {
@@ -156,15 +170,23 @@ cmd_report() {
   scp -q -O -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -P "$SSH_PORT" \
     root@127.0.0.1:/data/tether/log/events.log "$log" || die "could not fetch the event log from the target"
   say "event log: $log ($(wc -l < "$log") lines)"
+  # the recorder key (provisioned by build-image.sh into $VM/recorder.key) and the authenticated head let trip-report.js
+  # verify authenticity; without them it only checks structure
+  local vopts=()
+  if [ -s "$VM/recorder.key" ] && scp -q -O -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -P "$SSH_PORT"        root@127.0.0.1:/data/tether/log/events.log.head "$ROOT/events.head" 2>/dev/null; then
+    vopts=(--key "$VM/recorder.key" --head "$ROOT/events.head")
+  else
+    warn "no recorder key/head available: the report is an UNKEYED structural check only, authenticity NOT verified"
+  fi
   if [ -f "$ROOT/tools/trip-report.js" ]; then
-    node "$ROOT/tools/trip-report.js" "$log" -o "$ROOT/report.html" && say "report: $ROOT/report.html"
+    node "$ROOT/tools/trip-report.js" "$log" "${vopts[@]}" -o "$ROOT/report.html" && say "report: $ROOT/report.html"
   else
     warn "tools/trip-report.js not found; only the raw log was fetched"
   fi
 }
 
 cmd_down() {
-  say "stopping the QNX VM (only the one from $VM/output/qemu.pid)"
+  say "stopping the QNX VM (only the one from $VM/qemu.pid)"
   "$QNX/target/stop-qemu.sh" "$VM"
   if [ -f "$PIDFILE" ]; then
     local p; p="$(cat "$PIDFILE")"

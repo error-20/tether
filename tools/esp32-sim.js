@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 /*
- * esp32-sim: software twin of hardware/esp32-rc/esp32-rc.ino. Same UDP contract (docs/PROTOCOL.md 1b), same constants,
+ * esp32-sim: software twin of hardware/esp32-rc/esp32-rc.ino. Same UDP contract (docs/PROTOCOL.md 1b + 5.2: HMAC with an ESP32 boot nonce), same constants,
  * same control logic (ported 1:1 from the C sketch). Use it to rehearse without hardware:
  *
  *   node tools/esp32-sim.js                      listen on UDP 4210, live status line
@@ -13,6 +13,7 @@
  * Override: --set MAX_DUTY=0.5 --set V_FULL_MPS=20
  */
 const dgram = require('dgram');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -24,6 +25,14 @@ const DEFAULTS = {
   SERVO_US_MIN: 500, SERVO_US_MAX: 2400, STEER_DC_THRESH: 0.12, STEER_DC_DUTY: 0.70, STEER_DC_INVERT: 0,
   STATUS_HZ: 10, UDP_PORT: 4210, BATT_DIV_RATIO: 4.03,
 };
+const TEST_KEY = '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f'; // selftest only
+const HEX64 = /^[0-9a-fA-F]{64}$/;
+// V packet as the vehicle sends it (5.2): "<payload> |E <nonce> <mac>", mac = first 16 bytes hex of
+// HMAC-SHA256(key, "V\n" + nonce + "\n" + payload)
+function signV(keyHex, nonce, payload) {
+  const mac = crypto.createHmac('sha256', Buffer.from(keyHex, 'hex')).update('V\n' + nonce + '\n').update(payload).digest('hex').slice(0, 32);
+  return payload + ' |E ' + nonce + ' ' + mac;
+}
 function loadConfig(argv) {
   const cfg = Object.assign({}, DEFAULTS, { STEER_DC: 0 });
   const f = path.join(__dirname, '..', 'hardware', 'esp32-rc', 'config.h');
@@ -33,12 +42,19 @@ function loadConfig(argv) {
       const m = /^\s*#define\s+([A-Z0-9_]+)\s+(-?[0-9.]+)f?\b/.exec(line);
       if (m && m[1] in cfg) cfg[m[1]] = parseFloat(m[2]);
       if (/^\s*#define\s+STEER_DC\b/.test(line)) cfg.STEER_DC = 1;
+      const k = /^\s*#define\s+TETHER_ESP32_KEY\s+"([^"]*)"/.exec(line);
+      if (k) cfg._key = k[1];
     }
     from = 'hardware/esp32-rc/config.h';
   } catch (e) { /* defaults */ }
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--set' && argv[i + 1]) { const [k, v] = argv[i + 1].split('='); cfg[k] = parseFloat(v); i++; }
     if (argv[i] === '--steer-dc') cfg.STEER_DC = 1;
+    if (argv[i] === '--key' && argv[i + 1]) {
+      const v = argv[i + 1];
+      try { cfg._key = HEX64.test(v) ? v : fs.readFileSync(v, 'utf8').trim().split(/\s+/)[0]; } catch (e) { cfg._key = ''; }
+      i++;
+    }
   }
   cfg._from = from;
   return cfg;
@@ -48,26 +64,43 @@ const clampf = (v, a, b) => (v < a ? a : v > b ? b : v);
 
 // ---------------------------------------------------------------- the car (port of esp32-rc.ino)
 class EspCar {
-  constructor(cfg) {
+  constructor(cfg, keyHex) {
     this.c = cfg;
+    // no valid key: every V is rejected and the car stays in failsafe (the firmware does the same)
+    this.key = HEX64.test(keyHex || '') ? keyHex : null;
+    this.boot();
+  }
+  // power-up: new random nonce (esp_random() on the ESP32), all state cleared (5.2)
+  boot() {
+    const cfg = this.c;
+    this.nonce = crypto.randomBytes(4).toString('hex');
+    this.authRej = 0;
     this.cmdV = 0; this.cmdSteer = 0; this.cmdHazard = false; this.cmdMrm = false;
     this.lastSeq = 0; this.haveSeq = false; this.lastRxMs = 0; this.everRx = false; this.failsafe = true;
     this.duty = 0; this.brakeOn = true; this.servoDeg = cfg.SERVO_CENTER_DEG; this.steerDc = 0; this.hazardLed = false;
     this.pktCount = 0; this.dropCount = 0; this.badCount = 0; this.maxGapMs = 0;
     this.failsafeSince = null; this.failsafeEvents = [];
   }
-  // parseV(): returns true if well-formed V packet (applied or dropped as stale)
+  // parseV(): the datagram is "<payload> |E <nonce> <mac>". Accepted only with the CURRENT nonce, a valid MAC and
+  // seq > last accepted seq (strict: no sequence reset after a failsafe, that would reopen replay).
+  // Returns true if authentic and well-formed (applied or dropped as stale), false otherwise.
   parseV(str, now) {
     const c = this.c;
-    const p = str.trim().split(/\s+/);
+    const i = str.lastIndexOf(' |E ');
+    if (i < 0 || !this.key) { this.authRej++; return false; }
+    const m = /^([0-9a-f]{8}) ([0-9a-f]{32})\s*$/.exec(str.slice(i + 4));
+    if (!m || m[1] !== this.nonce) { this.authRej++; return false; }
+    const payload = str.slice(0, i);
+    const want = Buffer.from(signV(this.key, m[1], payload).slice(-32), 'hex');
+    if (!crypto.timingSafeEqual(want, Buffer.from(m[2], 'hex'))) { this.authRej++; return false; }
+    const p = payload.trim().split(/\s+/);
     if (p[0] !== 'V' || p.length < 5) return false;
     if (!/^\d+$/.test(p[1])) return false;
     const seq = parseInt(p[1], 10) >>> 0;
     const v = parseFloat(p[2]), st = parseFloat(p[3]), hz = parseInt(p[4], 10) || 0;
     if (!isFinite(v) || !isFinite(st)) return false;
     const mrm = (p[5] || '').startsWith('MRM');
-    if (this.failsafe || (this.everRx && now - this.lastRxMs > c.FAILSAFE_MS)) this.haveSeq = false;
-    if (this.haveSeq && seq <= this.lastSeq && (this.lastSeq - seq) < 1000) { this.dropCount++; return true; }
+    if (this.haveSeq && seq <= this.lastSeq) { this.dropCount++; return true; }
     this.haveSeq = true; this.lastSeq = seq;
     this.cmdV = clampf(v, 0, c.V_MAX_CLAMP);
     this.cmdSteer = clampf(st, -c.STEER_MAX_RAD, c.STEER_MAX_RAD);
@@ -107,13 +140,13 @@ class EspCar {
     this.hazardLed = hz && (Math.floor(now / 250) % 2 === 0);
   }
   servoUs() { const c = this.c; return Math.round(c.SERVO_US_MIN + (c.SERVO_US_MAX - c.SERVO_US_MIN) * (this.servoDeg / 180)); }
-  statusPacket() { return `S ${this.lastSeq} -55 0`; }  // rssi/battery are not simulated (fixed placeholders)
+  statusPacket() { return `S ${this.lastSeq} -55 0 ${this.nonce}`; }  // rssi/battery are not simulated (fixed placeholders)
 }
 
 // ---------------------------------------------------------------- UDP server wrapper
 function startSim(cfg, opts) {
   opts = opts || {};
-  const car = new EspCar(cfg);
+  const car = new EspCar(cfg, opts.key != null ? opts.key : cfg._key);
   const sock = dgram.createSocket('udp4');
   const t0 = process.hrtime.bigint();
   const nowMs = () => Number((process.hrtime.bigint() - t0) / 1000n) / 1000;   // float ms
@@ -157,16 +190,18 @@ function live(car, cfg, rate) {
 // ---------------------------------------------------------------- selftest
 async function selftest(cfg) {
   const sleep = ms => new Promise(r => setTimeout(r, ms));
-  const sim = await startSim(cfg, { port: 0, live: false });
+  const sim = await startSim(cfg, { port: 0, live: false, key: TEST_KEY });
   const car = sim.car;
   const cli = dgram.createSocket('udp4');
   const replies = [];
-  cli.on('message', m => replies.push(m.toString()));
+  let nonce = '00000000';   // bootstrap (5.2): the vehicle learns the real nonce from the S packets
+  cli.on('message', m => { const t = m.toString(); replies.push(t); const q = /^S \d+ -?\d+ \d+ ([0-9a-f]{8})$/.exec(t); if (q) nonce = q[1]; });
+  const vpkt = (n, body) => signV(TEST_KEY, n, body);
   await new Promise(r => cli.bind(0, '127.0.0.1', r));
   let seq = 100, run = true, st = { v: 0, steer: 0, hz: 0, src: 'OPERATOR' }, lastSendAt = 0;
   const sender = setInterval(() => {
     if (!run) return;
-    cli.send(`V ${seq++} ${st.v} ${st.steer} ${st.hz} ${st.src}`, sim.port, '127.0.0.1');
+    cli.send(vpkt(nonce, `V ${seq++} ${st.v} ${st.steer} ${st.hz} ${st.src}`), sim.port, '127.0.0.1');
     lastSendAt = sim.now();
   }, 20);
   const results = [];
@@ -175,6 +210,8 @@ async function selftest(cfg) {
 
   console.log(`esp32-sim selftest (constants from ${cfg._from}): V_FULL=${cfg.V_FULL_MPS} MAX_DUTY=${cfg.MAX_DUTY} FAILSAFE=${cfg.FAILSAFE_MS} ms${cfg.STEER_DC ? ' STEER_DC' : ''}`);
   check('starts in failsafe (no packet yet)', car.failsafe && car.brakeOn && car.duty === 0);
+  await sleep(150);
+  check('bootstrap packets with nonce 00000000 rejected, car answers S with its nonce, sender learns it', car.authRej > 0 && /^[0-9a-f]{8}$/.test(nonce) && nonce !== '00000000' && nonce === car.nonce, `nonce ${nonce}, authRej ${car.authRej}`);
 
   // 1. mapping
   st = { v: 6.0, steer: 0.30, hz: 0, src: 'OPERATOR' };
@@ -196,16 +233,40 @@ async function selftest(cfg) {
   st = { v: 22.2, steer: 0, hz: 0, src: 'OPERATOR' };
   // 4. stale seq dropped
   const drop0 = car.dropCount;
-  cli.send('V 5 0 0 0 OPERATOR', sim.port, '127.0.0.1');
+  cli.send(vpkt(nonce, 'V 5 0 0 0 OPERATOR'), sim.port, '127.0.0.1');
   await sleep(60);
-  check('stale/reordered seq dropped', car.dropCount > drop0 && car.cmdV > 20, `drops ${car.dropCount - drop0}, cmdV ${car.cmdV}`);
+  check('stale/reordered seq dropped (valid MAC, old seq)', car.dropCount > drop0 && car.cmdV > 20, `drops ${car.dropCount - drop0}, cmdV ${car.cmdV}`);
   // 5. garbage ignored
   const bad0 = car.badCount;
-  cli.send('hello', sim.port, '127.0.0.1'); cli.send('V x y', sim.port, '127.0.0.1'); cli.send('V 1 nan 0 0 OPERATOR', sim.port, '127.0.0.1');
+  cli.send('hello', sim.port, '127.0.0.1'); cli.send('V x y', sim.port, '127.0.0.1'); cli.send(vpkt(nonce, 'V 99999 nan 0 0 OPERATOR'), sim.port, '127.0.0.1');
   await sleep(40);
   check('malformed packets counted and ignored', car.badCount - bad0 === 3 && !car.failsafe, `bad +${car.badCount - bad0}`);
   // 6. S replies
-  check('S replies at ~10 Hz', replies.length >= 15 && /^S \d+ -?\d+ \d+$/.test(replies[replies.length - 1]), `${replies.length} replies, last "${replies[replies.length - 1]}"`);
+  check('S replies at ~10 Hz', replies.length >= 15 && /^S \d+ -?\d+ \d+ [0-9a-f]{8}$/.test(replies[replies.length - 1]), `${replies.length} replies, last "${replies[replies.length - 1]}"`);
+  // 6b. authentication (5.2): bad MAC, wrong nonce, replayed seq
+  {
+    const hi = seq + 5000;
+    const good = vpkt(nonce, `V ${hi} 0.0 0 0 OPERATOR`);       // would command v=0: visible if accepted
+    const rj0 = car.authRej, v0 = car.cmdV;
+    cli.send(good.slice(0, -1) + (good.endsWith('0') ? '1' : '0'), sim.port, '127.0.0.1');   // one altered MAC nibble
+    await sleep(40);
+    check('bad MAC rejected', car.authRej === rj0 + 1 && car.cmdV === v0 && car.lastSeq < hi, `authRej +${car.authRej - rj0}`);
+    const other = nonce === 'deadbeef' ? 'cafef00d' : 'deadbeef';
+    cli.send(vpkt(other, `V ${hi + 1} 0.0 0 0 OPERATOR`), sim.port, '127.0.0.1');            // valid MAC for another nonce
+    cli.send(vpkt(nonce, `V ${hi + 2} 0.0 0 0 OPERATOR`).replace(/ \|E [0-9a-f]{8} /, ' |E ' + other + ' '), sim.port, '127.0.0.1'); // nonce field swapped
+    await sleep(40);
+    check('wrong nonce rejected (other nonce / swapped nonce field)', car.authRej === rj0 + 3 && car.cmdV === v0 && car.lastSeq < hi, `authRej +${car.authRej - rj0 - 1}`);
+    // seq replay: a valid packet is accepted once, replaying it is dropped
+    const cap = vpkt(nonce, `V ${hi + 10} 22.2 0 0 OPERATOR`);
+    seq = hi + 20;                                                // the sender stream continues above the captured seq
+    cli.send(cap, sim.port, '127.0.0.1');
+    await sleep(30);
+    check('valid fresh packet accepted', car.lastSeq >= hi + 10, `lastSeq ${car.lastSeq}`);
+    const d0 = car.dropCount;
+    cli.send(cap, sim.port, '127.0.0.1'); cli.send(cap, sim.port, '127.0.0.1');
+    await sleep(30);
+    check('replayed seq rejected', car.dropCount === d0 + 2, `drops +${car.dropCount - d0}`);
+  }
   // 7. hazard blink at 2 Hz
   st = { v: 5, steer: 0, hz: 1, src: 'OPERATOR' };
   await sleep(100);
@@ -234,13 +295,28 @@ async function selftest(cfg) {
   }
   check('failsafe: duty 0, brake on, steering centred, hazards on',
     car.duty === 0 && car.brakeOn && (cfg.STEER_DC ? car.steerDc === 0 : car.servoDeg === cfg.SERVO_CENTER_DEG) && (car.hazardLed || Math.floor(sim.now() / 250) % 2 === 1));
-  // 10. recovery with restarted sequence numbers (sender restart)
-  seq = 3; st = { v: 8, steer: 0.1, hz: 0, src: 'OPERATOR' }; run = true;
+  // 10. recovery after the gap: the sender keeps its monotonic seq (no reset window: that would reopen replay)
+  st = { v: 8, steer: 0.1, hz: 0, src: 'OPERATOR' }; run = true;
   await sleep(70);
   const slewMax = cfg.SLEW_UP_PER_S * 0.07 + 0.03;
-  check('slew limits acceleration after recovery', car.duty > 0 && car.duty <= slewMax && car.duty < cfg.MAX_DUTY, `duty ${car.duty.toFixed(3)} <= ${slewMax.toFixed(3)} 70 ms after restart`);
+  check('slew limits acceleration after recovery', car.duty > 0 && car.duty <= slewMax && car.duty < cfg.MAX_DUTY, `duty ${car.duty.toFixed(3)} <= ${slewMax.toFixed(3)} 70 ms after the gap`);
   await sleep(250);
-  check('recovers after the gap (even with restarted seq)', !car.failsafe && !car.brakeOn && car.duty > 0, `duty ${car.duty.toFixed(3)}`);
+  check('recovers after the gap (same nonce, continuing seq)', !car.failsafe && !car.brakeOn && car.duty > 0, `duty ${car.duty.toFixed(3)}`);
+  // 11. ESP32 reboot: new nonce, state cleared; packets for the old nonce (even a captured valid one) are rejected
+  {
+    const oldNonce = nonce, oldPkt = vpkt(oldNonce, `V ${seq + 100000} 10 0 0 OPERATOR`);
+    st = { v: 8, steer: 0.1, hz: 0, src: 'OPERATOR' };
+    car.boot();
+    const rj0 = car.authRej;
+    check('reboot: new nonce, back in failsafe', car.nonce !== oldNonce && car.failsafe && car.lastSeq === 0);
+    cli.send(oldPkt, sim.port, '127.0.0.1');
+    await sleep(15);
+    check('old-nonce packets rejected after reboot', car.authRej > rj0 && car.failsafe && car.cmdV === 0, `authRej +${car.authRej - rj0}`);
+    await sleep(300);               // the S packets teach the sender the new nonce
+    check('sender learns the new nonce from S and recovers', nonce === car.nonce && !car.failsafe && car.cmdV > 7, `nonce ${nonce}`);
+    const c0 = car.cmdV, r1 = car.authRej; cli.send(oldPkt, sim.port, '127.0.0.1'); await sleep(30);
+    check('captured pre-reboot packet stays useless', car.cmdV === c0 && car.authRej === r1 + 1 && car.lastSeq < seq + 100000);
+  }
   clearInterval(sender); cli.close(); sim.stop();
   const ok = results.every(Boolean);
   console.log(ok ? `\nSELFTEST PASSED (${results.length} checks)` : `\nSELFTEST FAILED (${results.filter(x => !x).length} of ${results.length})`);
@@ -249,14 +325,15 @@ async function selftest(cfg) {
 
 // ---------------------------------------------------------------- main
 (async () => {
-  if (require.main !== module) { module.exports = { EspCar, loadConfig, startSim }; return; }
+  if (require.main !== module) { module.exports = { EspCar, loadConfig, startSim, signV }; return; }
   const argv = process.argv.slice(2);
   const arg = (n, d) => { const i = argv.indexOf('--' + n); return i >= 0 ? argv[i + 1] : d; };
   if (argv.includes('--help') || argv.includes('-h')) {
-    console.log('usage: node tools/esp32-sim.js [--port 4210] [--csv file] [--selftest] [--steer-dc] [--set NAME=value] [--quiet]'); return;
+    console.log('usage: node tools/esp32-sim.js [--key <file|64hex>] [--port 4210] [--csv file] [--selftest] [--steer-dc] [--set NAME=value] [--quiet]'); return;
   }
   const cfg = loadConfig(argv);
   if (argv.includes('--selftest')) { process.exit((await selftest(cfg)) ? 0 : 1); }
+  if (!HEX64.test(cfg._key || '')) console.log('WARNING: no valid 64-hex key (config.h TETHER_ESP32_KEY or --key): every V packet will be rejected, the car stays in failsafe');
   const sim = await startSim(cfg, { port: +arg('port', cfg.UDP_PORT), csv: arg('csv', null), live: !argv.includes('--quiet') });
   console.log(`esp32-sim listening on UDP ${sim.port}  (constants from ${cfg._from}; V_FULL=${cfg.V_FULL_MPS} MAX_DUTY=${cfg.MAX_DUTY} FAILSAFE=${cfg.FAILSAFE_MS} ms)`);
   console.log(`point the vehicle at it:  tether-vehicle -e <this-host-ip>:${sim.port}`);

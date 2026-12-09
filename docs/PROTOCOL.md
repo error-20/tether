@@ -149,3 +149,94 @@ Binary frames from a **camera**: `[uint32 big-endian header length][header JSON 
 The camera sensor and capture pipeline delay before `t_cap` is not measured; it adds a constant (typically tens of ms) that the vehicle config covers with `t_camera_ms`.
 
 Command uplink: `tether-link` writes `op_delay_ms + RTT/2` as an uplink sample to `/dev/tether/latency`.
+
+## 4. Protocol v4: authenticated link, car-side latency, regulatory fields (audit fixes, docs/AUDIT.md)
+
+### 4.1 HMAC on every UDP datagram (both directions, link and video)
+
+- **Key:** 32 random bytes, stored as 64 hex characters (first token of the file).
+  - Station: `--link-key <file>`, default `<repo>/link.key`.
+  - QNX: `/data/tether/link.key`, mode 0640, group 1102 (link and video).
+  - `scripts/gen-link-key.sh` creates it; `link.key` is gitignored.
+  - With no key, both sides refuse to run the link: no commands are accepted.
+- **Wire:** `<payload> |H <seq> <mac>`. The trailer is the last ` |H ` in the datagram.
+- **MAC:** `mac = lowercase hex of the first 16 bytes of HMAC-SHA256(key, chan + "\n" + seq + "\n" + payload)`.
+- **Channels (`chan`):** `S>V:link`, `V>S:link`, `S>V:video`, `V>S:video`. A packet authenticated for one direction or channel is rejected on any other (no reflection, no cross-channel replay).
+- **seq:** decimal uint64, strictly increasing per sender and channel. The sender starts at `wall_ms * 1000` at start-up and increments by 1 per datagram. The receiver accepts a datagram only if its MAC is valid **and** `seq > last_accepted_seq` for that channel, then stores it.
+- **Failures:** a datagram with a missing or bad trailer is dropped without being parsed and counted (TEL `auth_rej`). The station updates its link/video return address **only** from an authenticated datagram.
+
+### 4.2 Car-side latency (no longer trusting the client alone)
+
+- TEL gains `"tv"`: the vehicle's monotonic time in ms.
+- **Echo:** the operator page sends `echo` in every `cmd` (the `tv` of the newest TEL it has displayed; 0 if none). The station forwards it as an optional 7th field: `CMD <seq> <thr> <brk> <steer> <op_delay_ms> <station_id> <echo_tv>`.
+- **Loop measurement:** `tether-link` computes `loop = now_tv - echo_tv` (accepted only if 0 ≤ loop ≤ 10 000 ms). This is the full vehicle → station → operator → station → vehicle loop, measured on the car's clock, and it goes to the latency observer.
+- **Floor:** the envelope uses `total = max(g2g_p95 + up_p95, loop_p95, rtt)` (+ camera and actuation constants), so a client reporting 0 ms cannot go below what the car measures itself.
+- **Uplink:** `op_delay` must be finite and ≥ 0, otherwise the command is dropped.
+- TEL `lat` gains `loop` (p95 ms) and `floor` (`"loop"`, `"rtt"` or `""` when the client values were higher).
+- **g2g source:** the station accepts g2g only from the controlling operator (`tel.op`), or from any authenticated operator while nobody is in control.
+
+### 4.3 StVFernLV Annex 1 fields
+
+- `lat_sum`: measured glass-to-glass plus command latency in ms (§2.1.2, §2.2.2).
+- `lat_alert`: `lat_sum > 200` (§2.6.5: the driver must be alerted).
+- `v_adapt`: the §2.6.3 adapted speed in m/s, i.e. the speed that gives the same travel delay as a 0.2 s sum. Tether's reading: relative to the permitted maximum (`v_cap`), so `v_adapt = v_cap × 0.2 / (lat_sum / 1000)` when `lat_sum > 200`, else `v_cap`. The envelope enforces `v_max = min(physics envelope, v_adapt)`, and both are displayed. This is our interpretation of "zulässige relative Höchstgeschwindigkeit"; the regulation gives the method in words and a table (§2.6.4), not a formula.
+
+### 4.4 Browser access
+
+- **Token:** the station generates a session token (or takes `--token`) and writes it to `station/.token` (gitignored). Pages take it from `?k=<token>` and remember it. `hello` must carry `token`; otherwise the station closes the socket (code 4401).
+- **Origin:** if the WebSocket `Origin` header does not match the `Host` the page was served from, the handshake is refused.
+- **Ids:** unique per role. A `hello` with an id already connected for that role is refused (`{type:"error", error:"id in use"}`).
+
+### 4.5 Vehicle-side configuration: only in the safe direction
+
+`INJECT cam_range` accepts only values ≤ the profile default (40 m), and `INJECT lat_mrm` only ≤ the default (600 ms). They can tighten the envelope but never loosen it. `mrm`, `reset` and `disarm` are unchanged (`reset`/`disarm` only at standstill).
+
+### 4.6 Recorder
+
+- **Keyed chain:** each line's hash is `HMAC-SHA256(recorder_key, body)`. The key is `/data/tether/keys/recorder.key` (directory mode 0700, owned by the recorder). It is provisioned per image by `build-image.sh`, because in the secure image the recorder may not open `/dev/urandom`.
+- **Head file:** `<log>.head` (for example `events.log.head`) holds `seq hash hmac(key, "head|" + seq + "|" + hash)` and is rewritten after every event.
+- **Verification:** `tether-verify -k <key> -H <head> <log>` checks the chain from seq 1 with consecutive seq, the keyed hashes, and that the last line matches the authenticated head, which detects truncation, empty logs and rehashing.
+- **Write access:** only uid 1101 (envelope, MRM) may append events. Dedupe uses the kernel-supplied sender pid, never a client field.
+
+## 5. Protocol v5: TLS 1.3 with mutual certificates, ESP32 nonce, video echo
+
+Section 5 supersedes the HMAC framing of 4.1 for the link and video channels.
+
+### 5.1 Link and video channels
+
+- **Transport:** TLS 1.3 only (minimum and maximum version 1.3) over TCP. The station is the TLS server on TCP 47000 (link) and 47001 (video). `tether-link` and `tether-video` are TLS clients, outbound only, so they work through the QEMU NAT. This meets StVFernLV Annex 1 §3.11.3: an open, state-of-the-art standard, TLS 1.3, with certificates for mutual authentication.
+- **PKI:** a private CA ("Tether Operations CA", EC P-256). `scripts/gen-pki.sh` writes `<repo>/pki/` (gitignored):
+
+  | File | Contents |
+  |---|---|
+  | `ca.crt`, `ca.key` | the CA (keep the CA key offline in a real deployment) |
+  | `station.crt`, `station.key` | CN and SAN DNS `tether-station` |
+  | `vehicle.crt`, `vehicle.key` | CN `tether-vehicle` |
+  | `esp32.key` | 64 hex characters |
+
+- **Station side:** requires a client certificate that chains to the CA **and** has CN `tether-vehicle`. A handshake without one fails, and nothing is parsed. CLI: `--pki <dir>`, default `<repo>/pki`.
+- **Vehicle side:** verifies that the station's certificate chains to the CA and matches the host name `tether-station` (`SSL_set1_host`). The vehicle's files are `/data/tether/keys/ca.crt`, `vehicle.crt` and `vehicle.key` (the key is mode 0640, group 1102), and `build-image.sh` copies them from `<repo>/pki`.
+  - C CLI for `tether-link` and `tether-video`: `-A ca.crt -C vehicle.crt -K vehicle.key -N tether-station`. These are the defaults.
+  - With no certificates, the process refuses to run.
+- **Framing:** one message per line (`\n`-terminated, at most 8 KiB), with the same vocabulary as before (`HELLO`, `PING`/`PONG`, `TEL`, `MAP`, `EVT`, `COV`, `CMD`, `ARM`, `HANDOVER`, `INJECT`, `G2G`) and no HMAC trailer. TLS provides confidentiality, integrity and replay protection; each reconnect is a fresh handshake with fresh keys, which closes the restart replay window.
+- **Connections:** one per channel. A new authenticated connection replaces the old one (the vehicle restarted). The vehicle reconnects every second while disconnected.
+
+### 5.2 Physical car (ESP32): HMAC with an ESP32 nonce
+
+- **ESP32 → vehicle:** `S <seq_echo> <rssi_dbm> <battery_mv> <nonce>`, sent to any sender (harmless status). `nonce` is 8 hex characters, drawn at ESP32 boot with `esp_random()`.
+- **Vehicle → ESP32:** `V <seq> <v_mps> <steer_rad> <hazard> <src> |E <nonce> <mac>`, where `mac` = the first 16 bytes, hex, of `HMAC-SHA256(esp32_key, "V\n" + nonce + "\n" + "V <seq> <v_mps> <steer_rad> <hazard> <src>")`.
+- **ESP32 acceptance:** a `V` packet is accepted only if the nonce is the ESP32's current nonce, the MAC is valid and `seq` > the last accepted seq. Otherwise it is dropped, so the 250 ms failsafe keeps running.
+- **Bootstrap:** until the vehicle has learned the nonce from an `S` packet, it sends with nonce `00000000`; the ESP32 rejects those but answers with `S`. After an ESP32 reboot the nonce changes, so captured packets are useless.
+- **Keys:** vehicle `-E /data/tether/keys/esp32.key`; firmware `TETHER_ESP32_KEY` in `config.h`, which must be the same 64 hex characters.
+
+### 5.3 Video timestamp echo (car-measured video loop)
+
+- The camera page puts the newest `tel.tv` it has seen into every frame header (`"tv"`).
+- The operator page reports it with each displayed frame (`g2g` message field `tv`).
+- The station forwards `G2G <frame> <g2g_ms> <cam> <tv_cap>`.
+- `tether-video` computes `now_tv - tv_cap`, accepted only if it is between 0 and 10 000 ms. This is the loop car → camera → operator display → car measured on the car's own clock, and it goes into the latency observer's car-measured loop window.
+- A client cannot report a fresher `tv` than it has received, so this cannot be understated below the real network path. It overestimates glass-to-glass by the car → camera leg, which is conservative.
+
+### 5.4 Event queue
+
+`evq` counts every event it has to drop when full. As soon as space frees up, it records `EVENTS_DROPPED <n>`, so a gap in the evidence is itself recorded, never silent.

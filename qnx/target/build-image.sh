@@ -29,6 +29,20 @@ STAGE="$VM/stage"
 mkdir -p "$VM/local/snippets" "$STAGE"
 cp "$BIN"/* "$STAGE/"
 cp "$HERE/slm-tether.xml" "$HERE/tether-start.sh" "$HERE/station.conf" "$HERE/esp32.conf" "$STAGE/"
+# Identity and keys (docs/PROTOCOL.md 5.1, 5.2, 4.6). The TLS PKI lives in
+# <repo>/pki (gitignored; scripts/gen-pki.sh). The recorder's device key is
+# provisioned per image, because in the secure image the recorder may not open
+# /dev/urandom.
+ROOT="$(cd "$REPO/.." && pwd)"
+PKI="${PKI:-$ROOT/pki}"
+[ -f "$PKI/vehicle.crt" ] || "$ROOT/scripts/gen-pki.sh" "$PKI"
+for f in ca.crt vehicle.crt vehicle.key esp32.key; do
+  [ -f "$PKI/$f" ] || { echo "missing $PKI/$f (run scripts/gen-pki.sh)"; exit 1; }
+  cp "$PKI/$f" "$STAGE/$f"
+done
+[ -f "$VM/recorder.key" ] || { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' 
+' > "$VM/recorder.key"; chmod 600 "$VM/recorder.key"; }
+cp "$VM/recorder.key" "$STAGE/recorder.key"
 SECPOL="${SECPOL:-no}"
 if [ "$SECPOL" != no ]; then
   # One security type per process: tether-envelope -> tether_envelope_t
@@ -47,6 +61,12 @@ cat > "$VM/local/snippets/data_files.custom" <<EOF
 [type=dir uid=0 gid=0 perms=755] tether
 [type=dir uid=0 gid=0 perms=755] tether/bin
 [type=dir uid=1103 gid=1103 perms=755] tether/log
+[type=dir uid=1103 gid=1102 perms=750] tether/keys
+[uid=1103 gid=1103 perms=600] tether/keys/recorder.key=$STAGE/recorder.key
+[uid=1103 gid=1103 perms=600] tether/keys/esp32.key=$STAGE/esp32.key
+[uid=0 gid=1102 perms=644] tether/keys/ca.crt=$STAGE/ca.crt
+[uid=0 gid=1102 perms=644] tether/keys/vehicle.crt=$STAGE/vehicle.crt
+[uid=0 gid=1102 perms=640] tether/keys/vehicle.key=$STAGE/vehicle.key
 [uid=0 gid=0 perms=755] tether/bin/tether-vehicle=$STAGE/tether-vehicle
 [uid=0 gid=0 perms=755] tether/bin/tether-envelope=$STAGE/tether-envelope
 [uid=0 gid=0 perms=755] tether/bin/tether-mrm=$STAGE/tether-mrm

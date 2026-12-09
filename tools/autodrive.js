@@ -13,6 +13,7 @@
  *
  * Options
  *   --url ws://localhost:8090/ws    station (ws:// to the HTTP port; wss:// accepted, self-signed OK)
+ *   --token <hex>                   station session token (default: read station/.token)
  *   --id autopilot                  operator id (the camera is <id>-cam, the console <id>-dir)
  *   --speed 50                      cruise speed, km/h (the vehicle envelope clamps it anyway)
  *   --seconds N | --minutes N       duration (drive: default until Ctrl-C; soak: default 3 min)
@@ -48,8 +49,16 @@ if (flag('help') || flag('h') || argv.includes('-h')) {
   console.log(src.slice(src.indexOf('/*') + 3, src.indexOf('*/')).replace(/^ \* ?/gm, ''));
   process.exit(0);
 }
+
+// Browser/session token (docs/PROTOCOL.md 4.4): --token <hex>, else the station's station/.token
+function readToken() {
+  const t = arg('token', '');
+  if (t) return String(t);
+  try { return fs.readFileSync(path.join(__dirname, '..', 'station', '.token'), 'utf8').trim(); } catch (_) { return ''; }
+}
 const O = {
   url: arg('url', 'ws://localhost:8090/ws'),
+  token: readToken(),
   id: arg('id', 'autopilot'),
   scenario: arg('scenario', 'drive'),
   speed: +arg('speed', 50) / 3.6,
@@ -169,7 +178,7 @@ class Conn {
     this.ws.on('text', s => this._text(s));
     this.ws.on('close', () => { if (!closing) fatal('websocket closed (' + this.role + ')', 2); });
     this.ws.on('error', e => { if (!closing) fatal('websocket error (' + this.role + '): ' + e.message, 2); });
-    this.ws.send({ type: 'hello', role: this.role, id: this.id });
+    this.ws.send({ type: 'hello', role: this.role, id: this.id, token: O.token });
     this.timer = setInterval(() => this.ws.send({ type: 'sync', c: performance.now() }), 1000);
     for (let i = 0; i < 10; i++) { this.ws.send({ type: 'sync', c: performance.now() }); await sleep(40); }
     for (let i = 0; i < 50 && !this.synced; i++) await sleep(20);
@@ -343,7 +352,7 @@ function tick() {
     supervise(t, now);
   }
   seq = (seq + 1) >>> 0;
-  op.ws.send({ type: 'cmd', seq, throttle: +c.throttle.toFixed(3), brake: +c.brake.toFixed(3), steer: +c.steer.toFixed(3), t: Math.round(op.now()) });
+  op.ws.send({ type: 'cmd', seq, throttle: +c.throttle.toFixed(3), brake: +c.brake.toFixed(3), steer: +c.steer.toFixed(3), t: Math.round(op.now()), echo: echoTv() });
 }
 
 function supervise(t, now) {
@@ -383,6 +392,7 @@ async function until(pred, timeoutMs, label, pollMs) {
   return false;
 }
 const tel = () => W.tel || {};
+const echoTv = () => (W.tel && Number.isFinite(W.tel.tv)) ? Math.round(W.tel.tv) : 0;   // PROTOCOL 4.2: newest TEL.tv seen
 async function ensureArmed(timeoutMs, label) {
   sup.armWanted = true; sup.rejected = 0;
   return until(() => tel().armed && /NORMAL|LIMITED/.test(tel().mode || ''), timeoutMs, label || 'armed');
@@ -395,7 +405,7 @@ const JPEG = Buffer.from('/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP////////////////////
 let frameNo = 0;
 function sendFrame() {
   if (!cam || !cam.ws.open) return;
-  const hdr = Buffer.from(JSON.stringify({ frame: ++frameNo, t_cap: Math.round(cam.now()), cam: cam.id, w: 1, h: 1 }));
+  const hdr = Buffer.from(JSON.stringify({ frame: ++frameNo, t_cap: Math.round(cam.now()), tv: echoTv(), cam: cam.id, w: 1, h: 1 }));
   const pre = Buffer.alloc(4); pre.writeUInt32BE(hdr.length);
   cam.ws.sendBinary(Buffer.concat([pre, hdr, JPEG]));
 }
@@ -405,7 +415,7 @@ function onFrame(buf) { // operator side: report glass-to-glass for each receive
   if (hl < 2 || hl > 4096 || 4 + hl > buf.length) return;
   let h; try { h = JSON.parse(buf.toString('utf8', 4, 4 + hl)); } catch (_) { return; }
   const g = Math.max(0, Math.round(op.now() - h.t_cap));
-  op.ws.send({ type: 'g2g', frame: h.frame | 0, g2g: g, cam: h.cam });
+  op.ws.send({ type: 'g2g', frame: h.frame | 0, g2g: g, cam: h.cam, tv: h.tv | 0 });
 }
 
 // ---------------------------------------------------------------- live line
@@ -588,7 +598,7 @@ function finish(code) {
   if (closing) return;
   closing = true;
   if (liveShown && process.stdout.isTTY) process.stdout.write('\r\x1b[K');
-  try { op && op.ws && op.ws.send({ type: 'cmd', seq: ++seq, throttle: 0, brake: 0, steer: 0, t: Math.round(op.now()) }); } catch (_) { }
+  try { op && op.ws && op.ws.send({ type: 'cmd', seq: ++seq, throttle: 0, brake: 0, steer: 0, t: Math.round(op.now()), echo: echoTv() }); } catch (_) { }
   const failed = results.filter(r => !r.ok && !r.soft);
   if (code == null) code = failed.length ? 1 : 0;
   console.log(`\nautodrive ${O.scenario}: ${results.filter(r => r.ok).length} passed, ${failed.length} failed, ${results.filter(r => !r.ok && r.soft).length} warning(s)  ->  exit ${code}`);

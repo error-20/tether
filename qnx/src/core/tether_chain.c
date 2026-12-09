@@ -6,6 +6,8 @@
 #include "tether.h"
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <sys/types.h>
 
 static const uint32_t K[64] = {
     0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
@@ -86,57 +88,151 @@ void tsha256_hex(const void *data, size_t n, char out[65])
     out[64] = 0;
 }
 
+/* HMAC-SHA256 (RFC 2104). */
+void thmac_sha256(const uint8_t *key, size_t klen, const void *msg, size_t mlen, uint8_t out[32])
+{
+    uint8_t k[64], ipad[64], opad[64], inner[32];
+    memset(k, 0, sizeof(k));
+    if (klen > 64) { tsha256_t c; tsha256_init(&c); tsha256_update(&c, key, klen); tsha256_final(&c, k); }
+    else if (klen) memcpy(k, key, klen);
+    for (int i = 0; i < 64; i++) { ipad[i] = k[i] ^ 0x36; opad[i] = k[i] ^ 0x5c; }
+    tsha256_t c;
+    tsha256_init(&c); tsha256_update(&c, ipad, 64); tsha256_update(&c, msg, mlen); tsha256_final(&c, inner);
+    tsha256_init(&c); tsha256_update(&c, opad, 64); tsha256_update(&c, inner, 32); tsha256_final(&c, out);
+}
+
+void thex(const uint8_t *in, size_t n, char *out)
+{
+    static const char *h = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) { out[2 * i] = h[in[i] >> 4]; out[2 * i + 1] = h[in[i] & 15]; }
+    out[2 * n] = 0;
+}
+
+int tether_load_key(const char *path, uint8_t key[32])
+{
+    FILE *f = fopen(path, "r");
+    char hex[80] = "";
+    if (!f) return -1;
+    int ok = fscanf(f, "%79s", hex) == 1;
+    fclose(f);
+    if (!ok || strlen(hex) != 64) return -1;
+    for (int i = 0; i < 32; i++) {
+        unsigned v;
+        if (sscanf(hex + 2 * i, "%2x", &v) != 1) return -1;
+        key[i] = (uint8_t)v;
+    }
+    return 0;
+}
+
+static void chain_hash(const uint8_t *key, const char *body, size_t n, char out[65])
+{
+    if (key) { uint8_t d[32]; thmac_sha256(key, 32, body, n, d); thex(d, 32, out); }
+    else tsha256_hex(body, n, out);
+}
+
 /* Strip characters that would break the line format. */
 static void sanitize(const char *in, char *out, size_t len)
 {
     size_t o = 0;
-    for (; in && *in && o + 1 < len; in++) out[o++] = (*in == '|' || *in == '\n' || *in == '\r') ? ' ' : *in;
+    for (; in && *in && o + 1 < len; in++) {
+        unsigned char ch = (unsigned char)*in;
+        out[o++] = (ch == '|' || ch < 32 || ch == 127) ? ' ' : (char)ch;
+    }
     out[o] = 0;
 }
 
-int tether_chain_line(uint32_t seq, uint64_t t_ms, const char *type, const char *detail,
-                      const char prev[65], char hash_out[65], char *line, size_t len)
+int tether_chain_line(const uint8_t *key, uint32_t seq, uint64_t t_ms, const char *type,
+                      const char *detail, const char prev[65], char hash_out[65], char *line, size_t len)
 {
     char ty[32], de[200], body[320];
     sanitize(type, ty, sizeof(ty));
     sanitize(detail, de, sizeof(de));
     int n = snprintf(body, sizeof(body), "%u|%llu|%s|%s|%s", seq, (unsigned long long)t_ms, ty, de, prev);
     if (n < 0 || (size_t)n >= sizeof(body)) return -1;
-    tsha256_hex(body, (size_t)n, hash_out);
+    chain_hash(key, body, (size_t)n, hash_out);
     n = snprintf(line, len, "%s|%s\n", body, hash_out);
     return (n < 0 || (size_t)n >= len) ? -1 : n;
 }
 
-int tether_chain_verify_file(const char *path, int *bad_line, char *err, size_t errlen)
+int tether_chain_head(const uint8_t *key, uint32_t seq, const char hash[65], char *out, size_t len)
+{
+    char msg[96], mac[65];
+    uint8_t d[32];
+    if (!key) return -1;
+    int n = snprintf(msg, sizeof(msg), "head|%u|%s", seq, hash);
+    thmac_sha256(key, 32, msg, (size_t)n, d);
+    thex(d, 32, mac);
+    n = snprintf(out, len, "%u %s %s\n", seq, hash, mac);
+    return (n < 0 || (size_t)n >= len) ? -1 : n;
+}
+
+int tether_chain_verify_file(const char *path, const uint8_t *key, const char *head_path,
+                             int *bad_line, char *err, size_t errlen)
 {
     FILE *f = fopen(path, "r");
-    char line[512], prev[65];
+    char *line = NULL, prev[65];
+    size_t cap = 0;
+    ssize_t got;
     int n = 0;
+    uint32_t last_seq = 0;
     *bad_line = 0;
     memset(prev, '0', 64); prev[64] = 0;
     if (!f) { snprintf(err, errlen, "cannot open %s", path); return -1; }
-    while (fgets(line, sizeof(line), f)) {
+    while ((got = getline(&line, &cap, f)) != -1) {
         n++;
-        size_t L = strlen(line);
+        size_t L = (size_t)got;
+        if (memchr(line, 0, L)) { *bad_line = n; snprintf(err, errlen, "line %d: embedded NUL", n); break; }
         while (L && (line[L-1] == '\n' || line[L-1] == '\r')) line[--L] = 0;
         char *last = strrchr(line, '|');
-        if (!last || L < 66) { *bad_line = n; snprintf(err, errlen, "line %d: malformed", n); break; }
+        if (!last || L < 66 || strlen(last + 1) != 64) { *bad_line = n; snprintf(err, errlen, "line %d: malformed", n); break; }
         *last = 0;
         const char *hash = last + 1;
         char *pp = strrchr(line, '|');
         if (!pp) { *bad_line = n; snprintf(err, errlen, "line %d: malformed", n); break; }
+        unsigned seq = 0;
+        if (sscanf(line, "%u|", &seq) != 1 || seq != last_seq + 1) {
+            *bad_line = n; snprintf(err, errlen, "line %d: sequence gap (expected %u)", n, last_seq + 1); break;
+        }
         if (strncmp(pp + 1, prev, 64) != 0) {
             *bad_line = n; snprintf(err, errlen, "line %d: chain broken (prev hash mismatch)", n); break;
         }
         char calc[65];
-        tsha256_hex(line, strlen(line), calc);
+        chain_hash(key, line, strlen(line), calc);
         if (strcmp(calc, hash) != 0) {
-            *bad_line = n; snprintf(err, errlen, "line %d: content altered (hash mismatch)", n); break;
+            *bad_line = n; snprintf(err, errlen, "line %d: %s", n,
+                                    key ? "content altered or not signed with this key" : "content altered (hash mismatch)");
+            break;
         }
         memcpy(prev, hash, 64);
+        last_seq = seq;
     }
+    free(line);
     fclose(f);
     if (*bad_line) return n - 1;
+
+    if (head_path) {
+        /* The authenticated head names the last record: anything shorter is a
+         * truncation, an empty log is caught, and a re-hashed log does not match. */
+        if (!key) { *bad_line = n + 1; snprintf(err, errlen, "head check needs the key"); return n; }
+        FILE *h = fopen(head_path, "r");
+        unsigned hseq = 0; char hhash[80] = "", hmac[80] = "", expect[160];
+        if (!h || fscanf(h, "%u %79s %79s", &hseq, hhash, hmac) != 3) {
+            if (h) fclose(h);
+            *bad_line = n + 1; snprintf(err, errlen, "head record missing or unreadable (%s)", head_path); return n;
+        }
+        fclose(h);
+        char want[65]; memcpy(want, hhash, 64); want[64] = 0;
+        if (tether_chain_head(key, hseq, want, expect, sizeof(expect)) < 0 ||
+            strncmp(expect + strlen(expect) - 65, hmac, 64) != 0) {
+            *bad_line = n + 1; snprintf(err, errlen, "head record not authentic"); return n;
+        }
+        if (hseq != last_seq || strcmp(want, prev) != 0) {
+            *bad_line = n + 1;
+            snprintf(err, errlen, "log ends at record %u but the authenticated head says %u: truncated or replaced",
+                     last_seq, hseq);
+            return n;
+        }
+    }
     snprintf(err, errlen, "ok");
     return n;
 }

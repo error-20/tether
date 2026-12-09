@@ -246,6 +246,28 @@ static void test_anticipation(void)
     CHECK(tether_vmax_for(37, 0.5, 4.5) <= tether_vmax_for(37, 0.22, 4.5), "anticipation never loosens");
 }
 
+static void write_chain(const char *path, const uint8_t *key, int n, char last_hash[65])
+{
+    FILE *f = fopen(path, "w");
+    char prev[65], h[65], line[512];
+    memset(prev, '0', 64); prev[64] = 0;
+    for (int i = 1; i <= n; i++) {
+        char d[48]; snprintf(d, sizeof(d), "event %d | with pipe", i);
+        tether_chain_line(key, (uint32_t)i, 1000 + i, "TEST", d, prev, h, line, sizeof(line));
+        fputs(line, f);
+        memcpy(prev, h, 65);
+    }
+    fclose(f);
+    memcpy(last_hash, prev, 65);
+}
+
+static void write_head(const char *path, const uint8_t *key, uint32_t seq, const char hash[65])
+{
+    char buf[200];
+    tether_chain_head(key, seq, hash, buf, sizeof(buf));
+    FILE *f = fopen(path, "w"); fputs(buf, f); fclose(f);
+}
+
 static void test_hash_chain(void)
 {
     char hex[65];
@@ -255,30 +277,153 @@ static void test_hash_chain(void)
     CHECK(!strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"), "sha256('')");
     tsha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56, hex);
     CHECK(!strcmp(hex, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"), "sha256(448-bit)");
+    /* RFC 4231 test case 2 */
+    uint8_t mac[32];
+    thmac_sha256((const uint8_t *)"Jefe", 4, "what do ya want for nothing?", 28, mac);
+    thex(mac, 32, hex);
+    CHECK(!strcmp(hex, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"), "HMAC-SHA256 RFC 4231 #2");
 
-    char path[] = "/tmp/tether_test_chain.log";
-    FILE *f = fopen(path, "w");
-    char prev[65], h[65], line[512];
-    memset(prev, '0', 64); prev[64] = 0;
-    for (int i = 1; i <= 5; i++) {
-        char d[32]; snprintf(d, sizeof(d), "event %d | with pipe", i);
-        tether_chain_line((uint32_t)i, 1000 + i, "TEST", d, prev, h, line, sizeof(line));
-        fputs(line, f);
-        memcpy(prev, h, 65);
-    }
-    fclose(f);
-    int bad; char err[128];
-    int n = tether_chain_verify_file(path, &bad, err, sizeof(err));
-    CHECK(n == 5 && bad == 0, "intact chain verifies (%d, %s)", n, err);
+    uint8_t key[32], other[32];
+    for (int i = 0; i < 32; i++) { key[i] = (uint8_t)(i * 7 + 1); other[i] = (uint8_t)(i * 7 + 2); }
+    const char *log = "/tmp/tether_test_chain.log", *head = "/tmp/tether_test_chain.head";
+    char last[65];
+    int bad; char err[200];
 
-    /* Tamper: change one character in line 3. */
-    f = fopen(path, "r+");
+    write_chain(log, key, 5, last);
+    write_head(head, key, 5, last);
+    int n = tether_chain_verify_file(log, key, head, &bad, err, sizeof(err));
+    CHECK(n == 5 && bad == 0, "intact keyed chain + head verifies (%d, %s)", n, err);
+
+    /* audit claim 4a: truncation was accepted. Now the head says 5. */
+    write_chain(log, key, 3, last);
+    n = tether_chain_verify_file(log, key, head, &bad, err, sizeof(err));
+    CHECK(bad != 0, "truncated log detected (%s)", err);
+
+    /* audit claim 4b: an empty log verified OK */
+    FILE *f = fopen(log, "w"); fclose(f);
+    n = tether_chain_verify_file(log, key, head, &bad, err, sizeof(err));
+    CHECK(bad != 0, "emptied log detected (%s)", err);
+
+    /* audit claim 4c: a fully re-hashed forgery verified OK. Without the key the
+     * forger can only produce plain SHA-256 or a different key's chain. */
+    char fl[65];
+    write_chain(log, NULL, 5, fl);             /* forger recomputes with plain SHA-256 */
+    n = tether_chain_verify_file(log, key, head, &bad, err, sizeof(err));
+    CHECK(bad == 1, "re-hashed (unkeyed) forgery rejected at line %d (%s)", bad, err);
+    write_chain(log, other, 5, fl);            /* forger uses another key */
+    write_head(head, other, 5, fl);            /* ...and forges the head with it */
+    n = tether_chain_verify_file(log, key, head, &bad, err, sizeof(err));
+    CHECK(bad != 0, "forgery with a different key rejected (%s)", err);
+
+    /* naive edit of one line */
+    write_chain(log, key, 5, last);
+    write_head(head, key, 5, last);
+    f = fopen(log, "r+");
     char all[4096]; size_t L = fread(all, 1, sizeof(all), f); all[L] = 0;
     char *p3 = strstr(all, "event 3"); p3[6] = '9';
     rewind(f); fwrite(all, 1, L, f); fclose(f);
-    n = tether_chain_verify_file(path, &bad, err, sizeof(err));
-    CHECK(bad == 3 && n == 2, "tamper detected at line %d (%s)", bad, err);
-    unlink(path);
+    n = tether_chain_verify_file(log, key, head, &bad, err, sizeof(err));
+    CHECK(bad == 3 && n == 2, "edited line detected at line %d (%s)", bad, err);
+
+    /* audit: trailing junk after a NUL byte verified OK */
+    write_chain(log, key, 5, last);
+    f = fopen(log, "a"); fwrite("6|1|X|y\0junk\n", 1, 13, f); fclose(f);
+    n = tether_chain_verify_file(log, key, head, &bad, err, sizeof(err));
+    CHECK(bad == 6, "embedded NUL / junk line rejected (%s)", err);
+
+    /* missing head: completeness cannot be shown -> not OK */
+    write_chain(log, key, 5, last);
+    unlink(head);
+    n = tether_chain_verify_file(log, key, head, &bad, err, sizeof(err));
+    CHECK(bad != 0, "missing head record is not accepted (%s)", err);
+    unlink(log);
+}
+
+/* ---- audit claim 1 and new NaN findings (docs/AUDIT.md) ---- */
+static void test_audit_nonfinite(void)
+{
+    tether_profile_t p; tether_world_t w; tether_vstate_t s; tether_env_out_t e; tether_actuate_t a;
+    tether_profile_default(&p); tether_world_default(&w);
+    const double bad_t[] = { NAN, INFINITY, -INFINITY, -0.5 };
+    for (int i = 0; i < 4; i++) {
+        tether_vehicle_init(&s, &w); s.v = 10;
+        tether_envelope_compute(&p, &w, &s, bad_t[i], &e);
+        tether_opcmd_t full = { 1, 0, 0 };
+        tether_envelope_clamp(&p, &s, &full, &e, &a);
+        CHECK(isfinite(e.v_max) && e.v_max == 0.0 && a.accel < 0.0 && a.src == SRC_ENVELOPE,
+              "t_lat=%g: v_max %g, full throttle -> accel %g (must brake)", bad_t[i], e.v_max, a.accel);
+    }
+    CHECK(tether_vmax_for(37, NAN, 4.5) == 0.0 && tether_vmax_for(NAN, 0.3, 4.5) == 0.0 &&
+          tether_vmax_for(37, -1.0, 4.5) == 0.0 && tether_vmax_for(INFINITY, 0.3, 4.5) == 0.0,
+          "vmax_for: non-finite or negative inputs give 0");
+
+    const tether_opcmd_t badcmd[] = { { NAN, 0, 0 }, { 1, NAN, 0 }, { 0.2, 0, NAN }, { INFINITY, 0, 0 } };
+    for (int i = 0; i < 4; i++) {
+        tether_vehicle_init(&s, &w); s.v = 10;
+        tether_envelope_compute(&p, &w, &s, 0.3, &e);
+        tether_envelope_clamp(&p, &s, &badcmd[i], &e, &a);
+        CHECK(isfinite(a.accel) && a.accel < 0.0 && isfinite(a.steer), "non-finite operator command %d -> braking (accel %g)", i, a.accel);
+    }
+
+    /* vehicle model never becomes non-finite */
+    tether_vehicle_init(&s, &w); s.v = 10;
+    tether_actuate_t na = { NAN, NAN, false, SRC_ENVELOPE };
+    for (int i = 0; i < 100; i++) tether_vehicle_step(&s, &na, &p, 0.01);
+    CHECK(isfinite(s.v) && isfinite(s.x) && isfinite(s.y) && isfinite(s.hdg) && s.v < 10,
+          "vehicle fed NaN commands stays finite and brakes (v %g)", s.v);
+
+    /* latency window drops NaN / inf / negative samples */
+    tether_latwin_t lw; memset(&lw, 0, sizeof(lw));
+    uint64_t t0 = 1000000000ull;
+    for (int i = 0; i < 10; i++) tether_latwin_add(&lw, 100, t0 + (uint64_t)i * 1000000ull);
+    tether_latwin_add(&lw, NAN, t0 + 11000000ull);
+    tether_latwin_add(&lw, INFINITY, t0 + 12000000ull);
+    tether_latwin_add(&lw, -1e9, t0 + 13000000ull);
+    double mean, p95, last;
+    int cnt = tether_latwin_stats(&lw, t0 + 14000000ull, 2000, &mean, &p95, &last);
+    CHECK(cnt == 10 && mean == 100 && p95 == 100, "latency window rejects NaN/inf/negative (n %d mean %g)", cnt, mean);
+}
+
+/* ---- StVFernLV Annex 1 no. 2.6.3/2.6.4 ---- */
+static void test_regulatory(void)
+{
+    const double cap = 80.0 / 3.6;
+    CHECK(NEAR(tether_regulatory_vmax(cap, 200) * 3.6, 80, 1e-9), "sum 0.2 s: no adaptation (80 km/h)");
+    CHECK(NEAR(tether_regulatory_vmax(cap, 150) * 3.6, 80, 1e-9), "sum below 0.2 s: cap");
+    /* 2.6.4 table at 0.25 s: 80 -> 64 km/h (and 50 -> 40 for a 50 km/h limit) */
+    CHECK(NEAR(tether_regulatory_vmax(cap, 250) * 3.6, 64, 1e-9), "2.6.4: 80 km/h at 0.25 s -> 64 km/h");
+    CHECK(NEAR(tether_regulatory_vmax(50 / 3.6, 250) * 3.6, 40, 1e-9), "2.6.4: 50 km/h at 0.25 s -> 40 km/h");
+    /* same travel delay ("Fahrtverzug") as at 0.2 s */
+    double v = tether_regulatory_vmax(cap, 470);
+    CHECK(NEAR(v * 0.47, cap * 0.2, 1e-9), "travel delay preserved at 0.47 s (%.1f km/h)", v * 3.6);
+    CHECK(tether_regulatory_vmax(cap, NAN) == 0.0 && tether_regulatory_vmax(cap, -5) == 0.0, "non-finite sum -> 0");
+}
+
+/* ---- audit: turning into the geofence breached it (straight ray only) ---- */
+static void test_geofence_turning(void)
+{
+    tether_profile_t p; tether_world_t w; tether_vstate_t s; tether_env_out_t e; tether_actuate_t a;
+    tether_profile_default(&p); tether_world_default(&w);
+    w.n_obs = 0;
+    tether_vehicle_init(&s, &w);
+    /* The audit's case: driving PARALLEL to the y=105 edge, 5 m from it, at
+     * 15 m/s, then full left steer + full throttle. The straight ray never sees
+     * the edge; the car must still stop inside. (A start heading straight at the
+     * edge from 12 m at 15 m/s would be physically impossible to stop.) */
+    s.x = 0; s.y = 100; s.hdg = 0.0; s.v = 15;
+    tether_opcmd_t op = { 1.0, 0.0, -1.0 };                    /* full throttle, full left */
+    bool always_in = true;
+    for (int i = 0; i < 1000; i++) {
+        tether_envelope_compute(&p, &w, &s, 0.3, &e);
+        tether_envelope_clamp(&p, &s, &op, &e, &a);
+        tether_vehicle_step(&s, &a, &p, 0.01);
+        if (!tether_point_in_poly(w.fence, w.n_fence, s.x, s.y)) { always_in = false; break; }
+    }
+    CHECK(always_in, "turning hard into the approved-area boundary: never leaves it (x %.1f y %.1f v %.1f)", s.x, s.y, s.v);
+    /* a left turn towards the north edge reaches it sooner than the straight ray */
+    double arc = tether_arc_poly(w.fence, w.n_fence, 60, 95, M_PI / 2 - 0.6, 1.0 / 56.0, 80);
+    double ray = tether_ray_poly(w.fence, w.n_fence, 60, 95, M_PI / 2 - 0.6);
+    CHECK(arc < ray, "fence: turning arc %.1f m < straight ray %.1f m", arc, ray);
 }
 
 int main(void)
@@ -292,6 +437,9 @@ int main(void)
     test_latency_window();
     test_anticipation();
     test_hash_chain();
+    test_audit_nonfinite();
+    test_regulatory();
+    test_geofence_turning();
     printf("%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

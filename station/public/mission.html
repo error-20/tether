@@ -95,7 +95,8 @@ input[type=range]::-moz-range-thumb{width:1.5rem;height:1.5rem;border-radius:50%
     <div class="card">
       <h3><span>Speed vs envelope</span><span id="cvmax"></span></h3>
       <div class="vrow"><div class="big"><span id="vNow">0</span><small>km/h</small></div>
-        <div class="kv">v_max <b id="vMax">--</b> km/h<br>cap <b>80</b> km/h<br>cmd age <b id="cmdAge">--</b> ms</div></div>
+        <div class="kv">v_max <b id="vMax">--</b> km/h<br>v_adapt <b id="vAdapt">--</b> km/h <small title="StVFernLV Annex 1 2.6.3">(2.6.3)</small><br>cap <b>80</b> km/h<br>cmd age <b id="cmdAge">--</b> ms</div></div>
+      <div class="kv" style="margin:.4rem 0">latency sum <b id="latSum">--</b> ms <span id="latAlertM" style="display:none;background:#b91c1c;color:#fff;border-radius:.3rem;padding:.05rem .45rem;font-weight:800">ALERT &gt; 200 ms (2.6.5)</span><br>car-measured loop <b id="latLoop">--</b> ms <span id="latFloor" style="color:#fbbf24"></span> &middot; auth rejects <b id="authRej">--</b></div>
       <div id="vbar"><div id="vfill"></div><div id="vred"></div><div id="vmark"></div></div>
       <div class="scale"><span>0</span><span>20</span><span>40</span><span>60</span><span>80 cap</span></div>
     </div>
@@ -137,8 +138,8 @@ input[type=range]::-moz-range-thumb{width:1.5rem;height:1.5rem;border-radius:50%
       </div>
       <div id="walk"></div>
       <div class="sep"></div>
-      <div class="sl"><span>Camera range</span><input type="range" id="sCam" min="10" max="100" step="5" value="40"><output id="oCam">40 m</output></div>
-      <div style="font-size:.82rem;color:var(--dim2)">Delay/jitter/loss are real: applied to camera frames toward operators and to operator commands toward the vehicle. Camera range is injected into the vehicle (fog test).</div>
+      <div class="sl"><span>Camera range</span><input type="range" id="sCam" min="10" max="40" step="5" value="40"><output id="oCam">40 m</output></div>
+      <div style="font-size:.82rem;color:var(--dim2)">Delay/jitter/loss are real: applied to camera frames toward operators and to operator commands toward the vehicle. Camera range is injected into the vehicle (fog test; the vehicle accepts only values that tighten the envelope, 40 m max).</div>
       <div class="presets" style="margin-top:8px">
         <button class="btn p-cut" id="bMrm" title="INJECT mrm 1: operator-requested minimal risk maneuver">Emergency MRM</button>
         <button class="btn" id="bReset" title="INJECT reset 1: back to the start position (only at standstill)">Reset vehicle</button>
@@ -302,6 +303,12 @@ function update() {
   const fe = $('mFence'); fe.textContent = tel.in_fence ? 'INSIDE GEOFENCE' : 'OUTSIDE GEOFENCE'; fe.style.color = tel.in_fence ? '#6ee7a0' : '#ff8a80';
   const kv = T.kmh(tel.v), km = T.kmh(tel.v_max);
   $('vNow').textContent = Math.round(kv); $('vMax').textContent = km.toFixed(0);
+  $('vAdapt').textContent = tel.v_adapt == null ? '--' : T.kmh(tel.v_adapt).toFixed(0);
+  $('latSum').textContent = tel.lat_sum == null ? '--' : Math.round(tel.lat_sum);
+  $('latAlertM').style.display = tel.lat_alert ? 'inline-block' : 'none';
+  const loop = L.loop != null ? L.loop : tel.loop, floor = L.floor != null ? L.floor : tel.floor;
+  $('latLoop').textContent = loop == null ? '--' : Math.round(loop); $('latFloor').textContent = floor ? 'floor: ' + floor : '';
+  $('authRej').textContent = tel.auth_rej == null ? '--' : tel.auth_rej;
   $('cmdAge').textContent = tel.cmd_age; $('vfill').style.width = T.clamp(kv / 80 * 100, 0, 100) + '%'; $('vfill').style.background = mi.color;
   $('vmark').style.left = T.clamp(km / 80 * 100, 0, 100) + '%'; $('vred').style.width = (100 - T.clamp(km / 80 * 100, 0, 100)) + '%';
   $('nG').textContent = L.g2g == null ? '--' : Math.round(L.g2g); $('nU').textContent = L.up == null ? '--' : Math.round(L.up);

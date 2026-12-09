@@ -72,7 +72,7 @@ source ~/qnx800/qnxsdp-env.sh
 Optionally run the host unit tests first. They use a POSIX emulation of message passing, so they work without QNX:
 
 ```bash
-make test        # 88 checks: envelope physics, clamping, geofence, MRM, SHA-256 chain
+make test        # 122 checks: envelope physics, clamping, geofence, MRM, regulation, audit attacks, keyed chain
 ```
 
 Cross-compile for QNX with `qcc`. The `Makefile` selects the QNX toolchain with one variable:
@@ -718,14 +718,14 @@ HEADLESS=1 ./target/run-qemu.sh
 
 The test covers: unit tests on the target, an unauthorised actuation refused (`EPERM`), driving, a latency-triggered MRM, a link-loss MRM, killing `tether-video` mid-MRM, killing `tether-envelope` while driving, SLM restarts, and verification of the SHA-256 hash chain of the event log on the target. The script's exit code is the test's result.
 
-At the end you can verify the recorder's tamper-evident log yourself:
+At the end you can verify the recorder's keyed log yourself:
 
 ```bash
 ./target/qnx-ssh.sh /data/tether/bin/tether-verify /data/tether/log/events.log
 ```
 
 ```
-OK: 33 events, SHA-256 chain intact
+OK: 63 events, keyed chain intact and ends at the authenticated head (record 63)
 ```
 
 For the full demo with the operator pages, mission view and the scripted scenario:

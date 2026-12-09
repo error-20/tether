@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <math.h>
 
 #ifdef __QNXNTO__
 #include <devctl.h>
@@ -24,7 +25,9 @@ int lat_open(int for_write)
 int lat_report(int h, int path, double ms)
 {
     char line[48];
-    int n = snprintf(line, sizeof(line), "%s %.1f\n", path ? "up" : "g2g", ms);
+    static const char *names[] = { "g2g", "up", "loop", "rtt" };
+    if (path < 0 || path > 3 || !isfinite(ms)) return -1;
+    int n = snprintf(line, sizeof(line), "%s %.1f\n", names[path], ms);
     return write(h, line, (size_t)n) == n ? 0 : -1;
 }
 
@@ -47,6 +50,7 @@ int lat_open(int for_write)
 
 int lat_report(int h, int path, double ms)
 {
+    if (path < 0 || path > 3 || !isfinite(ms)) return -1;
     tmsg_lat_report_t m = { { TMSG_LAT_REPORT, 0 }, (uint8_t)path, (float)ms };
     int dummy;
     return tipc_send(h, &m, sizeof(m), &dummy, sizeof(dummy));

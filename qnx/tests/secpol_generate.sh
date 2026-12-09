@@ -18,7 +18,7 @@ echo "== security types"
 $Q 'pidin -f an_' | grep -E 'tether|slm|sshd'
 if [ "${SKIP_EXERCISE:-0}" != 1 ]; then
   # Physical-car path: QNX tether-vehicle -> ESP32 simulator on the WSL host
-  node ../tools/esp32-sim.js --port 4210 --csv build/esp32-sim.csv > build/esp32-sim.log 2>&1 &
+  node ../tools/esp32-sim.js --port 4210 --key ../pki/esp32.key --csv build/esp32-sim.csv > build/esp32-sim.log 2>&1 &
   SIM=$!
   $Q 'echo 10.0.2.2:4210 > /data/tether/esp32.conf; slay tether-vehicle'
   sleep 3

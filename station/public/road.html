@@ -94,7 +94,8 @@ function updateHud(now) {
   const blink = Math.floor(now / 250) % 2 === 0;           // 2 Hz, same as the physical car's hazard LEDs
   $('haz').style.visibility = tel.hazard && blink ? 'visible' : 'hidden';
   $('edge').style.display = tel.hazard && blink ? 'block' : 'none';
-  const lat = tel.lat || {}, s = 'src ' + (tel.src || '--') + '  g2g ' + T.fmt(lat.g2g) + ' ms  total ' + T.fmt(lat.total) + ' ms';
+  const lat = tel.lat || {}, s = 'src ' + (tel.src || '--') + '  g2g ' + T.fmt(lat.g2g) + ' ms  total ' + T.fmt(lat.total) + ' ms' +
+    (tel.lat_sum != null ? '  sum ' + T.fmt(tel.lat_sum) + ' ms' + (tel.lat_alert ? ' ALERT' : '') + '  v_adapt ' + T.fmt(T.kmh(tel.v_adapt)) + ' km/h' : '');
   if (s !== lastLink) { lastLink = s; $('link').textContent = s; }
 }
 

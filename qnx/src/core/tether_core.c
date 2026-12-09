@@ -159,6 +159,20 @@ double tether_ray_poly(const tvec2_t *poly, int n, double x, double y, double hd
     return best;
 }
 
+double tether_arc_poly(const tvec2_t *poly, int n, double x, double y, double hdg,
+                       double curvature, double max_range)
+{
+    const double ds = 0.25;
+    if (!isfinite(curvature)) curvature = 0.0;
+    for (double s = 0.0; s <= max_range; s += ds) {
+        if (!tether_point_in_poly(poly, n, x, y)) return s;
+        x += cos(hdg) * ds;
+        y += sin(hdg) * ds;
+        hdg += curvature * ds;
+    }
+    return max_range;
+}
+
 double tether_arc_obstacles(const tether_world_t *w, double x, double y, double hdg,
                             double curvature, double footprint, double max_range)
 {
@@ -232,8 +246,13 @@ void tether_vehicle_init(tether_vstate_t *s, const tether_world_t *w)
 void tether_vehicle_step(tether_vstate_t *s, const tether_actuate_t *cmd,
                          const tether_profile_t *p, double dt)
 {
-    double a_req = tether_clampd(cmd->accel, -p->a_brake_max, p->a_accel_max);
-    double st_req = tether_clampd(cmd->steer, -p->steer_max, p->steer_max);
+    /* A non-finite command is a fault: brake at the physical limit and hold
+     * the current steering. The state must never become non-finite. */
+    double a_req = isfinite(cmd->accel) ? tether_clampd(cmd->accel, -p->a_brake_max, p->a_accel_max)
+                                        : -p->a_brake_max;
+    double st_req = isfinite(cmd->steer) ? tether_clampd(cmd->steer, -p->steer_max, p->steer_max)
+                                         : s->steer;
+    if (!isfinite(dt) || dt <= 0.0) return;
 
     /* actuator lag: tau 0.1 s for longitudinal, 0.15 s for steering */
     s->a += (a_req - s->a) * tether_clampd(dt / 0.10, 0.0, 1.0);
@@ -266,7 +285,10 @@ void tether_vehicle_step(tether_vstate_t *s, const tether_actuate_t *cmd,
 
 void tether_latwin_add(tether_latwin_t *w, double ms, uint64_t now_ns)
 {
-    if (ms < 0.0) ms = 0.0;
+    /* A latency cannot be negative or non-finite: such a sample is a lie or a
+     * fault and is dropped (clamping a negative value to 0 would lower the
+     * envelope's delay, i.e. loosen it). */
+    if (!isfinite(ms) || ms < 0.0 || ms > 60000.0) return;
     w->s[w->head] = (float)ms;
     w->t_ns[w->head] = now_ns;
     w->head = (w->head + 1) % TETHER_LAT_WIN;
@@ -398,9 +420,23 @@ void tether_anticipate(double total_ms, double trend_ms_s, const tether_covmap_t
 
 double tether_vmax_for(double d_free, double t, double a)
 {
-    if (d_free <= 0.0 || a <= 0.0) return 0.0;
-    if (t < 0.0) t = 0.0;
-    return a * (-t + sqrt(t * t + 2.0 * d_free / a));
+    /* Fail safe: a non-finite or negative delay is not "zero delay". */
+    if (!isfinite(d_free) || !isfinite(t) || !isfinite(a)) return 0.0;
+    if (d_free <= 0.0 || a <= 0.0 || t < 0.0) return 0.0;
+    double v = a * (-t + sqrt(t * t + 2.0 * d_free / a));
+    return isfinite(v) && v > 0.0 ? v : 0.0;
+}
+
+double tether_regulatory_vmax(double v_cap, double lat_sum_ms)
+{
+    /* StVFernLV Annex 1 no. 2.6.3: the adapted speed gives the same travel
+     * delay ("Fahrtverzug", v * t) as a 0.2 s sum of glass-to-glass and
+     * control-command latency. Our reading: relative to the permitted maximum
+     * speed, v_adapt = v_cap * 0.2 / t_sum (matches the 2.6.4 table). */
+    if (!isfinite(v_cap) || v_cap <= 0.0) return 0.0;
+    if (!isfinite(lat_sum_ms) || lat_sum_ms < 0.0) return 0.0;
+    if (lat_sum_ms <= 200.0) return v_cap;
+    return v_cap * 200.0 / lat_sum_ms;
 }
 
 double tether_stop_dist(double v, double t, double a)
@@ -423,6 +459,20 @@ void tether_envelope_compute(const tether_profile_t *p, const tether_world_t *w,
     out->in_fence = tether_point_in_poly(w->fence, w->n_fence, s->x, s->y);
     double df = out->in_fence ? tether_ray_poly(w->fence, w->n_fence, s->x, s->y, s->hdg) : 0.0;
     out->d_fence = df < 0.0 ? 1e4 : df;
+    if (out->in_fence) {
+        /* The fence must hold for any turn the car can still make, not only the
+         * current wheel angle: steering keeps turning (actuator lag) and the
+         * speed-dependent limit widens as the car brakes. Check the current arc
+         * and the tightest arc allowed at this speed (4 m/s^2 lateral) both ways. */
+        double vv = s->v > 1.0 ? s->v : 1.0;
+        double k_lat = 4.0 / (vv * vv), k_max = tan(p->steer_max) / p->wheelbase;
+        if (k_lat > k_max) k_lat = k_max;
+        const double ks[3] = { tan(s->steer) / p->wheelbase, k_lat, -k_lat };
+        for (int i = 0; i < 3; i++) {
+            double da = tether_arc_poly(w->fence, w->n_fence, s->x, s->y, s->hdg, ks[i], p->cam_range * 2);
+            if (da < out->d_fence) out->d_fence = da;
+        }
+    }
 
     /* The operator can only react to what they can see: obstacles beyond
      * camera range are unknown, so free space is bounded by the camera range. */
@@ -434,6 +484,7 @@ void tether_envelope_compute(const tether_profile_t *p, const tether_world_t *w,
     if (d < 0.0) d = 0.0;
     out->d_free = d;
     out->t_lat_s = t_lat_s;
+    if (!isfinite(t_lat_s) || t_lat_s < 0.0) { out->v_max = 0.0; return; }
 
     double v = tether_vmax_for(d, t_lat_s, p->a_brake);
     /* Creep: inside the margin the operator may still edge forward (e.g. to
@@ -453,8 +504,11 @@ void tether_envelope_clamp(const tether_profile_t *p, const tether_vstate_t *s,
                            const tether_opcmd_t *op, tether_env_out_t *env,
                            tether_actuate_t *act)
 {
-    double thr = tether_clampd(op->throttle, 0.0, 1.0);
-    double brk = tether_clampd(op->brake, 0.0, 1.0);
+    /* A non-finite operator command means "stop", never "pass through". */
+    bool bad = !isfinite(op->throttle) || !isfinite(op->brake) || !isfinite(op->steer);
+    double thr = bad ? 0.0 : tether_clampd(op->throttle, 0.0, 1.0);
+    double brk = bad ? 1.0 : tether_clampd(op->brake, 0.0, 1.0);
+    if (!isfinite(env->v_max) || env->v_max < 0.0) env->v_max = 0.0;
     double a_op = thr * p->a_accel_max - brk * p->a_brake_max;
 
     /* Speed-dependent steering limit keeps lateral acceleration below ~4 m/s^2. */
@@ -465,7 +519,7 @@ void tether_envelope_clamp(const tether_profile_t *p, const tether_vstate_t *s,
     }
     /* Protocol: operator steer -1 = full left. Vehicle: positive wheel angle
      * turns counter-clockwise (left). Hence the sign flip. */
-    act->steer = -tether_clampd(op->steer, -1.0, 1.0) * st_lim;
+    act->steer = bad ? s->steer : -tether_clampd(op->steer, -1.0, 1.0) * st_lim;
     act->hazard = false;
 
     /* Longitudinal envelope. Below v_max: a P-controller on (v_max - v) limits

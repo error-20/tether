@@ -5,3 +5,8 @@ node_modules/
 *.log
 __pycache__/
 .DS_Store
+link.key
+station/.token
+*.key
+events.head
+pki/

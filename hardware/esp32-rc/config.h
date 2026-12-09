@@ -11,6 +11,12 @@
 #define AP_PASS          "tether-car"          // >= 8 chars
 #define UDP_PORT         4210
 
+// ---------------------------------------------------------------- authentication (docs/PROTOCOL.md 5.2)
+// 64 hex characters = the first line of pki/esp32.key. scripts/gen-pki.sh prints this define ready to paste.
+// The QNX vehicle must hold the same key (-E /data/tether/keys/esp32.key). With the placeholder below (or any
+// invalid key) the car rejects every V packet and stays in failsafe: it will not move.
+#define TETHER_ESP32_KEY "REPLACE_WITH_64_HEX_FROM_scripts_gen-pki.sh"
+
 // ---------------------------------------------------------------- mapping (must match tools/esp32-sim.js)
 #define V_FULL_MPS       22.2f   // simulated speed that means 100 % duty (80 km/h)
 #define MAX_DUTY         0.35f   // hard cap. KEEP LOW INDOORS (0.60 is the protocol default)

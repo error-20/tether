@@ -3,7 +3,7 @@
 /*
  * TETHER station server — zero dependencies.
  *   HTTPS :8443 (+ HTTP :8080)  static files + WebSocket /ws  (browsers)
- *   UDP   :47000 link, :47001 video                              (vehicle)
+ *   TLS 1.3 (mutual certs) TCP :47000 link, :47001 video          (vehicle, docs/PROTOCOL.md section 5)
  * Contract: docs/PROTOCOL.md
  */
 const http = require('http');
@@ -12,7 +12,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const dgram = require('dgram');
+const tls = require('tls');
 const cp = require('child_process');
 
 // ---------------------------------------------------------------- CLI
@@ -25,22 +25,43 @@ function arg(name, def) {
   return def;
 }
 if (process.argv.includes('--help') || process.argv.includes('-h')) {
-  console.log('usage: node server.js [--http-port 8080] [--https-port 8443] [--udp-link 47000] [--udp-video 47001] [--bind 0.0.0.0] [--san ip1,ip2]');
+  console.log('usage: node server.js [--http-port 8080] [--https-port 8443] [--link-port 47000] [--video-port 47001] [--pki <dir>] [--bind 0.0.0.0] [--san ip1,ip2] [--token <hex>]  (--udp-link/--udp-video are accepted as aliases of --link-port/--video-port)');
   process.exit(0);
 }
 const CFG = {
   httpPort: +arg('http-port', 8080),
   httpsPort: +arg('https-port', 8443),
-  udpLink: +arg('udp-link', 47000),
-  udpVideo: +arg('udp-video', 47001),
+  linkPort: +arg('link-port', arg('udp-link', 47000)),
+  videoPort: +arg('video-port', arg('udp-video', 47001)),
   bind: arg('bind', '0.0.0.0'),
 };
 const PUBLIC = path.join(__dirname, 'public');
+const REPO = path.join(__dirname, '..');
+const TOKEN_FILE = path.join(__dirname, '.token');
 const CERTS = path.join(__dirname, 'certs');
 const UP_TIMEOUT = 2000;
 
 const t0 = Date.now();
 const log = (...a) => console.log(((Date.now() - t0) / 1000).toFixed(1).padStart(7) + 's', ...a);
+// ---------------------------------------------------------------- PKI (docs/PROTOCOL.md 5.1) + browser token (4.4)
+const PKI_DIR = path.resolve(arg('pki', path.join(REPO, 'pki')));
+function loadPki() {
+  try {
+    return { ca: fs.readFileSync(path.join(PKI_DIR, 'ca.crt')), cert: fs.readFileSync(path.join(PKI_DIR, 'station.crt')), key: fs.readFileSync(path.join(PKI_DIR, 'station.key')) };
+  } catch (_) { return null; }
+}
+const PKI = loadPki();
+const TOKEN = (() => {
+  const t = arg('token', '');
+  if (t) return String(t);
+  return crypto.randomBytes(16).toString('hex');
+})();
+try { fs.writeFileSync(TOKEN_FILE, TOKEN + '\n', { mode: 0o600 }); fs.chmodSync(TOKEN_FILE, 0o600); } catch (e) { console.error('!! cannot write', TOKEN_FILE, e.message); }
+function tokenOk(t) {
+  if (typeof t !== 'string' || t.length !== TOKEN.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(t), Buffer.from(TOKEN));
+}
+
 process.on('uncaughtException', e => log('!! uncaught', e && e.stack || e));
 process.on('unhandledRejection', e => log('!! unhandled', e && e.stack || e));
 
@@ -103,10 +124,9 @@ const evtSeen = new Set(); // "seq:hash" of relayed recorder events
 const evts = [];           // JSON strings
 let lastTel = null;
 let rttMs = null;
-let linkAddr = null, videoAddr = null;
-let lastLink = 0, lastVideo = 0;
+let linkConn = null, videoConn = null; // the one authenticated TLS connection per channel
 let linkUp = false, videoUp = false;
-const stats = { cmd_in: 0, cmd_fwd: 0, cmd_drop: 0, frames_in: 0, frames_drop: 0, g2g_fwd: 0, tel: 0 };
+const stats = { cmd_in: 0, cmd_fwd: 0, cmd_drop: 0, frames_in: 0, frames_drop: 0, g2g_fwd: 0, g2g_rej: 0, tel: 0, auth_rej: 0, ws_rej: 0, tls_conn: 0, line_over: 0 };
 
 // ---------------------------------------------------------------- WebSocket (RFC6455)
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
@@ -134,6 +154,16 @@ const sendJSON = (c, o) => sendText(c, JSON.stringify(o));
 function handshake(req, socket) {
   const u = (req.url || '').split('?')[0];
   const key = req.headers['sec-websocket-key'];
+  // 4.4: a browser sends Origin; it must be the host that served the page (blocks cross-site WebSocket hijacking).
+  const origin = req.headers.origin;
+  if (origin) {
+    let oh = null;
+    try { oh = new URL(origin).host; } catch (_) { /* invalid */ }
+    if (!oh || oh.toLowerCase() !== String(req.headers.host || '').toLowerCase()) {
+      stats.ws_rej++; log('ws refused: Origin', origin, 'Host', req.headers.host);
+      socket.end('HTTP/1.1 403 Forbidden\r\n\r\n'); return;
+    }
+  }
   if (u !== '/ws' || !key || String(req.headers.upgrade || '').toLowerCase() !== 'websocket') {
     socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); return;
   }
@@ -143,9 +173,11 @@ function handshake(req, socket) {
   const c = {
     sock: socket, role: null, id: null, buf: Buffer.alloc(0), frag: null, fragLen: 0, lastPong: Date.now(),
     addr: (req.socket.remoteAddress || '').replace('::ffff:', ''), frames: 0, bytes: 0, fps: 0, kbps: 0, lastFrame: 0,
-    w: 0, h: 0, lastCmd: 0, cmds: 0, cmdHz: 0, subVideo: false, closed: false,
+    w: 0, h: 0, lastCmd: 0, cmds: 0, cmdHz: 0, subVideo: false, closed: false, authed: false,
   };
   clients.add(c);
+  // no hello with a valid token within 5 s: closed (4401)
+  c.authTimer = setTimeout(() => { if (!c.authed) { stats.ws_rej++; closeClient(c, 4401); } }, 5000);
   socket.on('data', d => {
     try { onData(c, d); } catch (e) { log('ws parse error', e.message); closeClient(c, 1002); }
   });
@@ -162,6 +194,7 @@ function closeClient(c, code) {
 function dropClient(c) {
   if (c.closed) return;
   c.closed = true;
+  clearTimeout(c.authTimer);
   clients.delete(c);
   if (c.role) log('ws -', c.role, c.id, c.addr);
 }
@@ -223,15 +256,27 @@ const safeId = (s, def) => (typeof s === 'string' && /^[A-Za-z0-9_.-]{1,24}$/.te
 
 // ---------------------------------------------------------------- browser messages
 function onMessage(c, op, payload) {
-  if (op === 2) return onBinary(c, payload);
+  if (op === 2) return c.authed ? onBinary(c, payload) : undefined;
   let m;
   try { m = JSON.parse(payload.toString('utf8')); } catch (_) { return; }
   if (!m || typeof m !== 'object') return;
+  if (!c.authed && m.type !== 'hello') return;
   switch (m.type) {
     case 'hello': {
+      if (c.authed) return;
+      if (!tokenOk(m.token)) { stats.ws_rej++; log('ws refused: bad token from', c.addr); closeClient(c, 4401); return; }
       const role = ['operator', 'camera', 'mission'].includes(m.role) ? m.role : null;
       if (!role) return;
-      c.role = role; c.id = safeId(m.id, role === 'operator' ? 'ipad1' : role === 'camera' ? 'phone1' : 'tv');
+      const id = safeId(m.id, role === 'operator' ? 'ipad1' : role === 'camera' ? 'phone1' : 'tv');
+      // 4.4: ids are unique per role. A live socket owns its id; a reconnect from the same address may replace
+      // a socket that has gone silent (half-open after a network drop: clients sync every 2 s).
+      for (const o of clients) {
+        if (o === c || o.closed || o.role !== role || o.id !== id) continue;
+        if (o.addr === c.addr && Date.now() - o.lastPong > 4000) closeClient(o, 1000);
+        else { sendJSON(c, { type: 'error', error: 'id in use' }); closeClient(c, 4409); return; }
+      }
+      c.authed = true; clearTimeout(c.authTimer);
+      c.role = role; c.id = id;
       log('ws +', role, c.id, c.addr);
       if (lastMap) sendText(c, lastMap);
       if (lastCov) sendText(c, lastCov);
@@ -251,11 +296,12 @@ function onMessage(c, op, payload) {
       const thr = num(m.throttle, 0, 1, 0), brk = num(m.brake, 0, 1, 0), st = num(m.steer, -1, 1, 0);
       const seq = (num(m.seq, 0, 4294967295, 0)) >>> 0;
       const t = +m.t, id = c.id;
+      const echo = Math.round(num(m.echo, 0, 9007199254740991, 0)); // newest displayed TEL.tv (4.2)
       impaired('cmd', () => {
         let d = Number.isFinite(t) ? Date.now() - t : 0;
         if (!(d >= 0)) d = 0; if (d > 10000) d = 10000;
         stats.cmd_fwd++;
-        sendLink(`CMD ${seq} ${thr.toFixed(3)} ${brk.toFixed(3)} ${st.toFixed(3)} ${Math.round(d)} ${id}`);
+        sendLink(`CMD ${seq} ${thr.toFixed(3)} ${brk.toFixed(3)} ${st.toFixed(3)} ${Math.round(d)} ${id} ${echo}`);
       });
       break;
     }
@@ -273,11 +319,15 @@ function onMessage(c, op, payload) {
     }
     case 'g2g': {
       if (c.role !== 'operator') return;
+      // 4.2: only the controlling operator's glass-to-glass counts (or any operator while nobody controls)
+      const ctl = lastTel && typeof lastTel.op === 'string' ? lastTel.op : '';
+      if (ctl && ctl !== '-' && ctl !== c.id) { stats.g2g_rej++; return; }
       const g = Math.round(num(m.g2g, 0, 60000, NaN));
       if (!Number.isFinite(g)) return;
       const fr = Math.round(num(m.frame, 0, 4294967295, 0)), cam = safeId(m.cam, 'cam');
+      const tvc = Math.round(num(m.tv, 0, 9007199254740991, 0)); // frame header tv (5.3)
       stats.g2g_fwd++;
-      sendVideo(`G2G ${fr} ${g} ${cam}`);
+      sendVideo(`G2G ${fr} ${g} ${cam} ${tvc}`);
       break;
     }
     case 'impair': {
@@ -305,7 +355,6 @@ function onBinary(c, buf) {
   let h;
   try { h = JSON.parse(buf.toString('utf8', 4, 4 + hl)); } catch (_) { return; }
   c.frames++; c.bytes += buf.length; c.lastFrame = Date.now(); c.w = h.w | 0; c.h = h.h | 0;
-  if (typeof h.cam === 'string') c.id = safeId(h.cam, c.id);
   stats.frames_in++;
   const out = frame(2, buf);
   impaired('video', () => {
@@ -316,33 +365,33 @@ function onBinary(c, buf) {
   });
 }
 
-// ---------------------------------------------------------------- UDP
-const linkSock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
-const videoSock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+// ---------------------------------------------------------------- TLS 1.3 link / video (docs/PROTOCOL.md 5.1)
+const MAX_LINE = 64 * 1024;
+const chanState = { link: { conn: null, last: 0 }, video: { conn: null, last: 0 } };
+let tlsInfo = { protocol: null, cipher: null, peer_cn: null };
 
-function udpSend(sock, addr, str) {
-  if (!addr) return;
-  try { sock.send(str, addr.port, addr.address, () => { }); } catch (_) { }
+function connSend(conn, str) {
+  if (!conn || conn.destroyed || !conn.writable) return;
+  try { conn.write(str + '\n'); } catch (_) { /* gone */ }
 }
-const sendLink = s => udpSend(linkSock, linkAddr, s);
-const sendVideo = s => udpSend(videoSock, videoAddr, s);
+const sendLink = s => connSend(chanState.link.conn, s);
+const sendVideo = s => connSend(chanState.video.conn, s);
 
 function broadcast(str, droppable) {
   const f = frame(1, Buffer.from(str));
   for (const c of clients) if (c.role) wsSendRaw(c, f, droppable);
 }
 
-linkSock.on('message', (msg, rinfo) => {
+function onLinkLine(line) {
+  const s = line.trim();
+  if (!s) return;
   try {
-    linkAddr = { address: rinfo.address, port: rinfo.port };
-    lastLink = Date.now();
-    const s = msg.toString('utf8').trim();
     const sp = s.indexOf(' ');
     const verb = sp < 0 ? s : s.slice(0, sp), rest = sp < 0 ? '' : s.slice(sp + 1);
     switch (verb) {
       case 'PING': {
         const p = rest.split(' ');
-        udpSend(linkSock, linkAddr, `PONG ${p[0]} ${p[1] || 0}`);
+        sendLink(`PONG ${p[0]} ${p[1] || 0}`);
         break;
       }
       case 'TEL': {
@@ -351,7 +400,7 @@ linkSock.on('message', (msg, rinfo) => {
         stats.tel++;
         lastTel = o;
         if (o.lat && Number.isFinite(+o.lat.rtt)) rttMs = +o.lat.rtt;
-        broadcast(JSON.stringify(Object.assign({ type: 'tel' }, o)), true);
+        broadcast(JSON.stringify(Object.assign({ type: 'tel' }, o)), true); // includes camera clients (they echo tel.tv, 5.3)
         break;
       }
       case 'MAP': {
@@ -384,17 +433,56 @@ linkSock.on('message', (msg, rinfo) => {
       }
       default: break; // HELLO etc: registration only
     }
-  } catch (e) { /* malformed datagram: ignore */ }
-});
+  } catch (e) { /* malformed line: ignore */ }
+}
+const onVideoLine = () => { /* HELLO video: registration only */ };
 
-videoSock.on('message', (msg, rinfo) => {
-  videoAddr = { address: rinfo.address, port: rinfo.port };
-  lastVideo = Date.now();
-});
-
-for (const [s, name, port] of [[linkSock, 'link', CFG.udpLink], [videoSock, 'video', CFG.udpVideo]]) {
-  s.on('error', e => log('!! udp', name, e.message));
-  s.bind(port, CFG.bind, () => log(`UDP ${name} listening on ${CFG.bind}:${port}`));
+function makeTlsServer(name, port, onLine) {
+  const st = chanState[name];
+  const srv = tls.createServer({
+    ca: PKI.ca, cert: PKI.cert, key: PKI.key,
+    minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3',
+    requestCert: true, rejectUnauthorized: true,
+  }, sock => {
+    // chain already verified against our CA (rejectUnauthorized); additionally require the vehicle identity (5.1)
+    const peer = sock.getPeerCertificate();
+    const cn = peer && peer.subject && peer.subject.CN;
+    if (!sock.authorized || cn !== 'tether-vehicle') {
+      stats.auth_rej++; log(name, 'refused: peer CN', cn, sock.authorizationError || '');
+      sock.destroy(); return;
+    }
+    stats.tls_conn++;
+    sock.setNoDelay(true);
+    tlsInfo = { protocol: sock.getProtocol(), cipher: (sock.getCipher() || {}).name || null, peer_cn: cn };
+    const old = st.conn;
+    st.conn = sock; st.last = Date.now();
+    if (old && old !== sock) { try { old.destroy(); } catch (_) { } }
+    log(name, 'vehicle connected from', (sock.remoteAddress || '').replace('::ffff:', ''), tlsInfo.protocol, tlsInfo.cipher);
+    let buf = '';
+    sock.setEncoding('utf8');
+    sock.on('data', d => {
+      st.last = Date.now();
+      buf += d;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 1);
+        if (line.length > MAX_LINE) { stats.line_over++; sock.destroy(); return; }
+        onLine(line);
+      }
+      if (buf.length > MAX_LINE) { stats.line_over++; log(name, 'oversize line: dropping connection'); sock.destroy(); }
+    });
+    sock.on('error', () => { });
+    sock.on('close', () => { if (st.conn === sock) { st.conn = null; log(name, 'vehicle disconnected'); } });
+  });
+  srv.on('tlsClientError', (e, sock) => { stats.auth_rej++; log(name, 'TLS handshake refused:', (e && e.message || '').slice(0, 80)); });
+  srv.on('error', e => log('!! tls', name, e.message));
+  srv.listen(port, CFG.bind, () => log(`TLS 1.3 ${name} listening on ${CFG.bind}:${port} (client certificate required)`));
+  return srv;
+}
+if (!PKI) log('!! no usable PKI in ' + PKI_DIR + ' (ca.crt, station.crt, station.key): the vehicle link is DISABLED. Run scripts/gen-pki.sh');
+else {
+  makeTlsServer('link', CFG.linkPort, onLinkLine);
+  makeTlsServer('video', CFG.videoPort, onVideoLine);
 }
 
 // ---------------------------------------------------------------- status
@@ -410,7 +498,7 @@ function statusObj() {
     type: 'status', link_up: linkUp, video_up: videoUp, rtt_ms: rttMs, cameras: cams, operators: ops,
     impair: Object.assign({}, impair), t: now,
     mission_count: [...clients].filter(c => c.role === 'mission').length,
-    counters: Object.assign({}, stats),
+    counters: Object.assign({}, stats), auth_rej: stats.auth_rej, key_ok: !!PKI, tls: tlsInfo,
   };
 }
 function broadcastStatus() { broadcast(JSON.stringify(statusObj())); }
@@ -421,9 +509,11 @@ setInterval(() => {
     if (c.role === 'camera') { c.fps = c.frames / dt; c.kbps = c.bytes * 8 / 1000 / dt; c.frames = 0; c.bytes = 0; }
     if (c.role === 'operator') { c.cmdHz = c.cmds / dt; c.cmds = 0; }
   }
-  const lu = now - lastLink < UP_TIMEOUT, vu = now - lastVideo < UP_TIMEOUT;
-  if (lu !== linkUp) log('link', lu ? 'UP' : 'DOWN', linkAddr ? linkAddr.address + ':' + linkAddr.port : '');
-  if (vu !== videoUp) log('video', vu ? 'UP' : 'DOWN', videoAddr ? videoAddr.address + ':' + videoAddr.port : '');
+  // up = authenticated connection AND something heard within UP_TIMEOUT (a half-open TCP peer goes DOWN)
+  const lc = chanState.link, vc = chanState.video;
+  const lu = !!lc.conn && now - lc.last < UP_TIMEOUT, vu = !!vc.conn && now - vc.last < UP_TIMEOUT;
+  if (lu !== linkUp) log('link', lu ? 'UP' : 'DOWN');
+  if (vu !== videoUp) log('video', vu ? 'UP' : 'DOWN');
   linkUp = lu; videoUp = vu;
   if (!lu) rttMs = null;
   broadcastStatus();
@@ -450,6 +540,10 @@ function handler(req, res) {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({ ips: lanIPs().map(i => i.ip), httpsPort: CFG.httpsPort, httpPort: CFG.httpPort, t: Date.now() }));
       return;
+    }
+    if (u === '/api/events' || u === '/api/report') {
+      const k = new URL(req.url, 'http://x').searchParams.get('k') || req.headers['x-tether-token'] || '';
+      if (!tokenOk(String(k))) { res.writeHead(401, { 'Content-Type': 'text/plain' }); res.end('token required (?k=)'); return; }
     }
     if (u === '/api/events') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -512,16 +606,17 @@ setTimeout(() => {
   for (const h of hosts) {
     console.log(`  [${(ips.find(i => i.ip === h) || { name: 'lo' }).name}]`);
     if (cert) {
-      console.log(`    operator (iPad)  https://${h}:${CFG.httpsPort}/operator.html`);
-      console.log(`    camera  (phone)  https://${h}:${CFG.httpsPort}/camera.html`);
-      console.log(`    mission (TV)     https://${h}:${CFG.httpsPort}/mission.html`);
-    } else console.log(`    http://${h}:${CFG.httpPort}/   (no HTTPS: phone camera and tilt need it)`);
+      console.log(`    operator (iPad)  https://${h}:${CFG.httpsPort}/operator.html?k=${TOKEN}`);
+      console.log(`    camera  (phone)  https://${h}:${CFG.httpsPort}/camera.html?k=${TOKEN}`);
+      console.log(`    mission (TV)     https://${h}:${CFG.httpsPort}/mission.html?k=${TOKEN}`);
+    } else console.log(`    http://${h}:${CFG.httpPort}/?k=${TOKEN}   (no HTTPS: phone camera and tilt need it)`);
   }
-  console.log(`  laptop (no cert prompt)  http://localhost:${CFG.httpPort}/`);
+  console.log(`  laptop (no cert prompt)  http://localhost:${CFG.httpPort}/?k=${TOKEN}`);
+  console.log(`  session token: ${TOKEN}  (also in ${TOKEN_FILE}); every page needs ?k=<token>. Behind lan-proxy use https://<windows-ip>:9443/...?k=${TOKEN}`);
   console.log(L);
   console.log('  !! FIRST TIME ON EACH DEVICE: the certificate is self-signed.');
   console.log('  !! Open the https:// URL, tap "Advanced" -> "Proceed / Visit this website".');
   console.log('  !! Camera (getUserMedia) and tilt sensors only work over https or localhost.');
-  console.log(`  Vehicle UDP: link ${CFG.udpLink}, video ${CFG.udpVideo}   (impairment is REAL delay/loss, labeled "injected")`);
+  console.log(`  Vehicle TLS 1.3 (mutual certs, ${PKI_DIR}): link ${CFG.linkPort}, video ${CFG.videoPort}   (impairment is REAL delay/loss, labeled "injected")`);
   console.log(L + '\n');
 }, 300);
