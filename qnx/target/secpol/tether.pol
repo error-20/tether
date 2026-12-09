@@ -3,28 +3,24 @@
 #
 # Generated with secpolgenerate on a SECPOL=open image while the full end-to-end
 # suite exercised the system (qnx/tests/secpol_generate.sh), then reviewed by
-# hand. Compiled by mkqnximage (secpolcompile) into /proc/boot/secpol.bin for
-# SECPOL=secure images.
+# qnx/tests/secpol_review.py. Compiled by mkqnximage (secpolcompile) into
+# /proc/boot/secpol.bin for SECPOL=secure images.
 #
-# The safety property this policy enforces in the kernel:
+# Safety property enforced in the kernel (verified by secpol_review.py):
 #   Only tether_envelope_t and tether_mrm_t may connect to the vehicle channel
 #   (tether_vehicle_t). The network-facing processes (tether_link_t,
 #   tether_video_t) cannot, and neither can a root shell (user_root_t).
 #   This is in addition to the vehicle's own credential check (uid 1101).
 #
-# Least privilege after start-up: each Tether process holds pathspace, setuid,
-# mem_lock and similar abilities only while it is root during init. After it
-# drops to its uid, only the "nonroot" rules apply, i.e. just its channel
-# connections.
+# Review edits against the generated policy:
+#   - removed the vehicle-channel grant from: user_root_t
+#     (observed only because the suite deliberately tries to actuate from a root shell)
+#   - user_root_t: read-only diagnostics (tether_envelope_t, tether_recorder_t, tether_mrm_t)
+#   - added (paths the suite cannot reliably exercise): tether_link_t->tether_mrm_t
 #
-# Reviewed changes against the generated policy:
-#   - user_root_t: removed channel_connect to tether_vehicle_t (it appeared only
-#     because the test suite deliberately tried tether-ctl actuate from a root shell)
-#   - user_root_t: added read-only diagnostics (tether_envelope_t,
-#     tether_recorder_t, tether_mrm_t) for tether-ctl status/events/mrm
-#
-# Everything outside the Tether section is the stock mkqnximage system as
-# observed by secpolgenerate.
+# Least privilege after start-up: each Tether process holds abilities such as
+# pathspace, setuid and mem_lock only while it is root during init; after it
+# drops to its uid only the "nonroot" rules apply.
 # SPDX-License-Identifier: Apache-2.0
 # =============================================================================
 
@@ -511,15 +507,15 @@ allow tether_latency_t self:ability {
 # === Rules for type tether_link_t ============
 allow tether_link_t self:ability {
     nonroot
-    channel_connect:tether_recorder_t,tether_latency_t,tether_mrm_t,tether_envelope_t
+    channel_connect:io_sock_t,tether_recorder_t,tether_latency_t,tether_envelope_t,tether_mrm_t
+    network/jailroot
 };
 allow tether_link_t self:ability {
     setuid:1102
     setgid:1102
     prot_exec
     map_fixed
-    channel_connect:io_sock_t
-    network/jailroot
+    channel_connect:random_t
 };
 
 # === Rules for type tether_mrm_t ============
@@ -586,15 +582,15 @@ allow tether_vehicle_t self:ability {
 # === Rules for type tether_video_t ============
 allow tether_video_t self:ability {
     nonroot
-    channel_connect:tether_latency_t
+    channel_connect:io_sock_t,tether_latency_t
+    network/jailroot
 };
 allow tether_video_t self:ability {
     setuid:1102
     setgid:1102
     prot_exec
     map_fixed
-    channel_connect:io_sock_t
-    network/jailroot
+    channel_connect:random_t
 };
 
 # === Rules for type user_root_t ============
@@ -603,8 +599,6 @@ allow user_root_t self:ability {
     setuid:0
     setgid:0
     fork
-    # Tether (reviewed): a root shell may QUERY the safety unit (tether-ctl status,
-    # events, mrm) but may NOT connect to the vehicle channel.
     channel_connect:devb_t,io_sock_t,tether_envelope_t,tether_recorder_t,tether_mrm_t
     network/jailroot
 };

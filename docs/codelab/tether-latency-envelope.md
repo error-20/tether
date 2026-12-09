@@ -725,7 +725,7 @@ At the end you can verify the recorder's keyed log yourself:
 ```
 
 ```
-OK: 49 events, keyed chain intact and ends at the authenticated head (record 49)
+OK: 63 events, keyed chain intact and ends at the authenticated head (record 63)
 ```
 
 For the full demo with the operator pages, mission view and the scripted scenario:
