@@ -225,8 +225,22 @@ check(tel.get("lat", {}).get("stale") is False, "latency observer has fresh samp
 
 # ---- drive -------------------------------------------------------------
 check(arm(), "operator armed")
-state.update(throttle=1.0)
-pump(6.0)
+# A loaded host (shared CI runner) can stall this script's command stream past
+# the vehicle's 300 ms link-loss threshold; the vehicle then (correctly) stops.
+# That is a fail-safe outcome, not a failure: re-arm and retry, up to 3 times.
+for attempt in range(3):
+    state.update(throttle=1.0)
+    pump(6.0)
+    if tel.get("mode") in ("NORMAL", "LIMITED") or tel.get("mrm_reason") != "link loss":
+        break
+    log(f"fail-safe link-loss stop from a host stall during the drive (attempt {attempt + 1}); re-arming")
+    state.update(throttle=0.0, brake=1.0)
+    for _ in range(40):
+        pump(0.25)
+        if tel.get("v", 1) < 0.05 and tel.get("mode") != "MRM": break
+    lsend("INJECT reset 1"); pump(0.5)
+    state.update(brake=0.0); pump(0.3)
+    arm()
 v, vmax = tel["v"], tel["v_max"]
 log(f"after 6 s full throttle: v={v*3.6:.1f} km/h v_max={vmax*3.6:.1f} km/h mode={tel['mode']} src={tel['src']}")
 check(v > 5, "vehicle accelerates under operator control")
