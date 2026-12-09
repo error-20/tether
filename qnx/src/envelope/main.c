@@ -39,14 +39,16 @@ static tether_covmap_t g_cov;   /* learned connectivity map (vehicle memory) */
 
 static station_t *station_get(const char *id, bool create)
 {
-    station_t *free_slot = NULL, *oldest = &g_st[0];
+    station_t *free_slot = NULL, *oldest = NULL;
     for (int i = 0; i < MAX_STATIONS; i++) {
         if (g_st[i].id[0] && !strcmp(g_st[i].id, id)) return &g_st[i];
         if (!g_st[i].id[0] && !free_slot) free_slot = &g_st[i];
-        if (g_st[i].t_ns < oldest->t_ns) oldest = &g_st[i];
+        bool is_op = S.armed && g_st[i].id[0] && !strcmp(g_st[i].id, S.op);
+        if (!is_op && (oldest == NULL || g_st[i].t_ns < oldest->t_ns)) oldest = &g_st[i];
     }
     if (!create) return NULL;
     station_t *s = free_slot ? free_slot : oldest;
+    if (!s) return NULL;
     memset(s, 0, sizeof(*s));
     snprintf(s->id, sizeof(s->id), "%s", id);
     return s;
@@ -96,6 +98,7 @@ static void tick(void)
         g_lat = lat_open(0);
     }
     if (g_lat >= 0 && lat_get(g_lat, &S.lat) == 0) {
+        if (!isfinite(S.lat.total_ms) || S.lat.total_ms < 0.0) S.lat.valid = 0;
         if (S.lat.valid) last_good = S.lat;
     } else {
         if (g_lat >= 0) { lat_close(g_lat); g_lat = -1; }
@@ -157,6 +160,10 @@ static void tick(void)
 
     /* 4. envelope */
     tether_envelope_compute(&P, &W, &S.veh, S.anticip.used / 1000.0, &S.env);
+    /* Measured glass-to-glass + command latency (no anticipation), Annex 1 2.1.2/2.2.2 */
+    S.lat_sum_ms = tl;
+    S.v_adapt = tether_regulatory_vmax(P.v_cap, tl);
+    if (S.v_adapt < S.env.v_max) S.env.v_max = S.v_adapt;
 
     /* 4/5. faults and mode logic */
     S.cmd_age_ms = S.armed ? station_age_ms(S.op, now) : 1e9;
@@ -257,7 +264,16 @@ static void handle_arm(const char *id)
     else if (lat_total_ms() > P.lat_mrm_ms) snprintf(why, sizeof(why), "latency %.0f ms above %.0f ms", lat_total_ms(), P.lat_mrm_ms);
     else if (station_age_ms(id, now) > P.cmd_stale_ms) snprintf(why, sizeof(why), "no live command stream from %s", id);
     else if (!S.env.in_fence)          snprintf(why, sizeof(why), "outside approved area");
-    if (why[0]) { evq_post("ARM_REJECTED", "%s: %s", id, why); return; }
+    if (why[0]) {
+        static uint64_t last_rej;
+        static unsigned suppressed;
+        if (now - last_rej >= 1000000000ull) {
+            if (suppressed) evq_post("ARM_REJECTED", "%s: %s (+%u more in the last second)", id, why, suppressed);
+            else evq_post("ARM_REJECTED", "%s: %s", id, why);
+            last_rej = now; suppressed = 0;
+        } else suppressed++;
+        return;
+    }
 
     S.armed = 1;
     snprintf(S.op, sizeof(S.op), "%s", id);
@@ -278,8 +294,17 @@ static void handle_handover(const char *from, const char *to)
 
 static void handle_inject(const char *key, double val)
 {
-    if (!strcmp(key, "cam_range") && val >= 5 && val <= 200) { P.cam_range = val; evq_post("CONFIG", "camera range %.0f m", val); }
-    else if (!strcmp(key, "lat_mrm") && val >= 100 && val <= 5000) { P.lat_mrm_ms = val; evq_post("CONFIG", "MRM latency threshold %.0f ms", val); }
+    static tether_profile_t D;     /* defaults: the loosest values ever allowed */
+    static bool d_init;
+    if (!d_init) { tether_profile_default(&D); d_init = true; }
+    if (!isfinite(val)) return;
+    if (!strcmp(key, "cam_range")) {
+        if (val >= 5 && val <= D.cam_range) { P.cam_range = val; evq_post("CONFIG", "camera range %.0f m", val); }
+        else evq_post("CONFIG_REJECTED", "camera range %.0f m: only %.0f..%.0f m (may tighten, never loosen)", val, 5.0, D.cam_range);
+    } else if (!strcmp(key, "lat_mrm")) {
+        if (val >= 100 && val <= D.lat_mrm_ms) { P.lat_mrm_ms = val; evq_post("CONFIG", "MRM latency threshold %.0f ms", val); }
+        else evq_post("CONFIG_REJECTED", "MRM threshold %.0f ms: only 100..%.0f ms (may tighten, never loosen)", val, D.lat_mrm_ms);
+    }
     else if (!strcmp(key, "mrm")) { if (S.armed) g_manual_mrm = true; }
     else if (!strcmp(key, "reset") || !strcmp(key, "disarm")) {
         if (S.veh.v < 0.1 && S.mode != MODE_MRM) {
@@ -340,10 +365,18 @@ int main(int argc, char **argv)
             }
             continue;
         }
+        if (n < (int)sizeof(tmsg_hdr_t)) { tipc_error(srv, info.rcvid, EINVAL); continue; }
+        size_t need = m.hdr.type == TMSG_OPCMD ? sizeof(tmsg_opcmd_t)
+                    : (m.hdr.type == TMSG_ARM || m.hdr.type == TMSG_HANDOVER) ? sizeof(tmsg_station_t)
+                    : m.hdr.type == TMSG_INJECT ? sizeof(tmsg_inject_t) : sizeof(tmsg_hdr_t);
+        if ((size_t)n < need) { tipc_error(srv, info.rcvid, EINVAL); continue; }
         switch (m.hdr.type) {
         case TMSG_OPCMD: {
             m.op.station[sizeof(m.op.station) - 1] = 0;
+            if (!isfinite(m.op.cmd.throttle) || !isfinite(m.op.cmd.brake) || !isfinite(m.op.cmd.steer) ||
+                !isfinite(m.op.op_delay_ms)) break;      /* invalid: the stream goes stale -> link loss */
             station_t *st = station_get(m.op.station, true);
+            if (!st) break;
             if (m.op.seq > st->seq || m.op.seq + 1000 < st->seq || !st->t_ns) {  /* drop reordered */
                 st->cmd = m.op.cmd; st->seq = m.op.seq; st->op_delay = m.op.op_delay_ms;
                 st->t_ns = tether_now_ns();

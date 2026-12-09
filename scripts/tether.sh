@@ -39,7 +39,14 @@ vm_running() { [ -f "$VM/output/qemu.pid" ] && kill -0 "$(cat "$VM/output/qemu.p
 target_ready() { "$SSH" 'test -e /dev/name/local/tether/envelope' >/dev/null 2>&1; }
 station_up() { curl -s -m 2 -o /dev/null "http://localhost:$HTTP_PORT/"; }
 
+# The station and the vehicle share one HMAC key (docs/PROTOCOL.md 4.1): <repo>/link.key, copied into the image.
+ensure_key() {
+  [ -s "$ROOT/link.key" ] || say "creating the link key"
+  sh "$ROOT/scripts/gen-link-key.sh" "$ROOT/link.key" || die "could not create $ROOT/link.key"
+}
+
 build() {
+  ensure_key
   load_sdp
   say "building for QNX (make qnx)"
   make -C "$QNX" qnx 2>&1 | grep -E 'error|warning' ; [ "${PIPESTATUS[0]}" -eq 0 ] || die "QNX build failed"
@@ -74,10 +81,12 @@ urls() {
   ips="$(hostname -I 2>/dev/null)"
   echo
   say "station URLs (self-signed certificate: accept it once per device)"
-  echo "    laptop, no cert prompt   http://localhost:$HTTP_PORT/"
-  echo "    mission (TV)             https://localhost:$HTTPS_PORT/mission.html"
-  echo "    operator (iPad)          https://<windows-lan-ip>:9443/operator.html   (through the proxy below)"
-  echo "    camera (phone)           https://<windows-lan-ip>:9443/camera.html"
+  local k=""; [ -s "$ROOT/station/.token" ] && k="?k=$(cat "$ROOT/station/.token")"
+  echo "    every page needs the session token: use the URLs the station prints (they end in ?k=<token>; also in station/.token)"
+  echo "    laptop, no cert prompt   http://localhost:$HTTP_PORT/$k"
+  echo "    mission (TV)             https://localhost:$HTTPS_PORT/mission.html<?k=token>"
+  echo "    operator (iPad)          https://<windows-lan-ip>:9443/operator.html<?k=token>   (through the proxy below)"
+  echo "    camera (phone)           https://<windows-lan-ip>:9443/camera.html<?k=token>"
   echo "    phones/iPad on Wi-Fi need the Windows-side proxy:  node station/lan-proxy.js   (or scripts\\tether.ps1 up)"
   for ip in $ips; do echo "    WSL address              https://$ip:$HTTPS_PORT/ (reachable from Windows only)"; done
   echo "    hands-free demo          node tools/autodrive.js --url ws://localhost:$HTTP_PORT/ws --scenario demo"
@@ -88,7 +97,7 @@ start_station_bg() {
   if station_up; then say "a station already answers on :$HTTP_PORT, reusing it"; return 0; fi
   say "starting the station in the background (log $STATION_LOG)"
   : > "$STATION_LOG"
-  ( cd "$ROOT" && nohup setsid node station/server.js --http-port "$HTTP_PORT" --https-port "$HTTPS_PORT" > "$STATION_LOG" 2>&1 & echo $! > "$PIDFILE" )
+  ( cd "$ROOT" && nohup setsid node station/server.js --http-port "$HTTP_PORT" --https-port "$HTTPS_PORT" --link-key "$ROOT/link.key" > "$STATION_LOG" 2>&1 & echo $! > "$PIDFILE" )
   local i
   for i in $(seq 1 20); do station_up && return 0; sleep 0.5; done
   tail -5 "$STATION_LOG"; die "station did not start"
@@ -104,7 +113,7 @@ cmd_up() {
   say "running the station in the foreground (Ctrl-C stops it; the VM keeps running, 'tether.sh down' stops it)"
   cd "$ROOT" || exit 1
   echo $$ > "$PIDFILE"
-  exec node station/server.js --http-port "$HTTP_PORT" --https-port "$HTTPS_PORT"
+  exec node station/server.js --http-port "$HTTP_PORT" --https-port "$HTTPS_PORT" --link-key "$ROOT/link.key"
 }
 
 cmd_demo() {
@@ -149,6 +158,8 @@ cmd_status() {
   "$QNX/target/qnx-run.sh" "$QNX/target/qnx-status.sh"
 }
 
+# keyed verification on the target (docs/PROTOCOL.md 4.6): chain + authenticated head (detects truncation and rehashing).
+# tether-verify defaults: key /data/tether/keys/recorder.key, head <log>.head
 cmd_verify() { "$SSH" '/data/tether/bin/tether-verify /data/tether/log/events.log'; }
 
 cmd_report() {
@@ -156,8 +167,16 @@ cmd_report() {
   scp -q -O -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -P "$SSH_PORT" \
     root@127.0.0.1:/data/tether/log/events.log "$log" || die "could not fetch the event log from the target"
   say "event log: $log ($(wc -l < "$log") lines)"
+  # the recorder key (provisioned by build-image.sh into $VM/recorder.key) and the authenticated head let trip-report.js
+  # verify authenticity; without them it only checks structure
+  local vopts=()
+  if [ -s "$VM/recorder.key" ] && scp -q -O -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -P "$SSH_PORT"        root@127.0.0.1:/data/tether/log/events.log.head "$ROOT/events.head" 2>/dev/null; then
+    vopts=(--key "$VM/recorder.key" --head "$ROOT/events.head")
+  else
+    warn "no recorder key/head available: the report is an UNKEYED structural check only, authenticity NOT verified"
+  fi
   if [ -f "$ROOT/tools/trip-report.js" ]; then
-    node "$ROOT/tools/trip-report.js" "$log" -o "$ROOT/report.html" && say "report: $ROOT/report.html"
+    node "$ROOT/tools/trip-report.js" "$log" "${vopts[@]}" -o "$ROOT/report.html" && say "report: $ROOT/report.html"
   else
     warn "tools/trip-report.js not found; only the raw log was fetched"
   fi

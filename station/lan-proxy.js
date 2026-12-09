@@ -39,6 +39,9 @@ const listenPort = +arg('listen', 9443);
 const target = arg('target', wslIp() + ':8443');
 const [tHost, tPort] = [target.split(':')[0], +(target.split(':')[1] || 8443)];
 let conns = 0;
+// The station requires its session token (?k=) on every page; it is written to station/.token (docs/PROTOCOL.md 4.4).
+let token = '';
+try { token = require('fs').readFileSync(require('path').join(__dirname, '.token'), 'utf8').trim(); } catch (_) { /* station runs in WSL: the file may be elsewhere */ }
 
 const srv = net.createServer(c => {
   conns++;
@@ -54,7 +57,7 @@ srv.listen(listenPort, '0.0.0.0', () => {
   for (const [name, addrs] of Object.entries(os.networkInterfaces())) {
     for (const a of addrs || []) {
       if (a.family !== 'IPv4' || a.internal || /vEthernet|WSL|Loopback/i.test(name)) continue;
-      console.log(`  ${name}:  https://${a.address}:${listenPort}/   operator / camera / mission`);
+      console.log(`  ${name}:  https://${a.address}:${listenPort}/operator.html?k=${token || '<token>'}   (also camera.html / mission.html)`);
     }
   }
 });

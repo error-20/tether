@@ -19,14 +19,32 @@
   T.clamp = (v, a, b) => Math.min(b, Math.max(a, v));
   T.q = new URLSearchParams(location.search);
 
+  // ------------------------------------------------------------ session token (docs/PROTOCOL.md 4.4)
+  // The station prints URLs with ?k=<token>. Remember it, send it in hello, and keep it in links between pages.
+  T.token = (function () {
+    let k = T.q.get('k');
+    try { if (k) localStorage.tetherToken = k; else k = localStorage.tetherToken || ''; } catch (e) { k = k || ''; }
+    return k || '';
+  })();
+  T.withToken = function (href) {
+    if (!T.token || !href || /^[a-z][a-z0-9+.-]*:/i.test(href) || href.charAt(0) === '#') return href;
+    if (/[?&]k=/.test(href)) return href;
+    const h = href.indexOf('#'), base = h < 0 ? href : href.slice(0, h), frag = h < 0 ? '' : href.slice(h);
+    return base + (base.indexOf('?') < 0 ? '?' : '&') + 'k=' + encodeURIComponent(T.token) + frag;
+  };
+  T.fixLinks = function () { for (const a of document.querySelectorAll('a[href]')) a.setAttribute('href', T.withToken(a.getAttribute('href'))); };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', T.fixLinks); else T.fixLinks();
+
   // ------------------------------------------------------------ connection + clock sync
   /**
    * T.connect({role, id, on:{tel,map,evt,status,open,close,sync}, onBinary(ab)})
    * conn.now() = station clock (ms). conn.send(obj). conn.sendBin(blob|ArrayBuffer).
    */
   T.connect = function (opts) {
+    // ids are unique per role (the station refuses a second connected id): viewers get a random suffix
+    const myId = opts.role === 'mission' ? (opts.id + '-' + Math.random().toString(16).slice(2, 6)).slice(0, 24) : opts.id;
     const conn = {
-      role: opts.role, id: opts.id, ws: null, open: false, tel: null, map: null, status: null, evts: [],
+      role: opts.role, id: myId, authFail: false, idInUse: false, ws: null, open: false, tel: null, map: null, status: null, evts: [],
       offset: Date.now() - performance.now(), rtt: null, synced: false, samples: [], telAt: 0, mapListeners: [],
     };
     const on = opts.on || {};
@@ -48,17 +66,18 @@
       conn.ws = ws;
       ws.onopen = () => {
         conn.open = true; backoff = 400; syncCount = 0;
-        conn.send({ type: 'hello', role: opts.role, id: opts.id });
+        conn.send({ type: 'hello', role: opts.role, id: myId, token: T.token });
         if (opts.subscribeVideo) conn.send({ type: 'subscribe', video: true });
         clearInterval(syncTimer);
         const tick = () => { doSync(); syncCount++; };
         tick(); syncTimer = setInterval(() => { tick(); if (syncCount === 12) { clearInterval(syncTimer); syncTimer = setInterval(tick, 2000); } }, 250);
         emit('open');
       };
-      ws.onclose = () => {
+      ws.onclose = ev => {
         conn.open = false; clearInterval(syncTimer);
+        conn.authFail = !!(ev && ev.code === 4401);   // missing/wrong token: open the URL printed by the station (?k=...)
         emit('close');
-        setTimeout(connect, backoff); backoff = Math.min(2000, backoff * 1.5);
+        setTimeout(connect, conn.authFail ? 3000 : backoff); backoff = Math.min(2000, backoff * 1.5);
       };
       ws.onerror = () => { try { ws.close(); } catch (e) { } };
       ws.onmessage = ev => {
@@ -79,6 +98,7 @@
           case 'map': conn.map = m; emit('map', m); break;
           case 'evt': conn.evts.push(m); if (conn.evts.length > 300) conn.evts.shift(); emit('evt', m); break;
           case 'status': conn.status = m; emit('status', m); break;
+          case 'error': conn.idInUse = /id in use/.test(m.error || ''); emit('error', m); break;
           default: emit(m.type, m);
         }
       };

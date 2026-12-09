@@ -29,9 +29,11 @@ jobs:
       - name: Station smoke test (station + mock vehicle + autodrive)
         run: |
           set -e
-          node station/server.js --http-port 8092 --https-port 8445 --udp-link 47300 --udp-video 47301 > station.log 2>&1 &
+          # link key shared by station and mock vehicle (docs/PROTOCOL.md 4.1); the station writes its session token to station/.token
+          sh scripts/gen-link-key.sh "$RUNNER_TEMP/link.key"
+          node station/server.js --http-port 8092 --https-port 8445 --udp-link 47300 --udp-video 47301 --link-key "$RUNNER_TEMP/link.key" > station.log 2>&1 &
           echo $! > station.pid
-          node tools/mock-vehicle.js --link 47300 --video 47301 --quiet > mock.log 2>&1 &
+          node tools/mock-vehicle.js --link 47300 --video 47301 --key "$RUNNER_TEMP/link.key" --quiet > mock.log 2>&1 &
           echo $! > mock.pid
           sleep 3
           for p in / /operator.html /camera.html /mission.html /common.js; do
@@ -40,7 +42,13 @@ jobs:
           curl -fsS http://localhost:8092/api/info
           echo
           rc=0
+          # autodrive reads the session token from station/.token
           node tools/autodrive.js --url ws://localhost:8092/ws --scenario drive --seconds 20 --quiet || rc=$?
+          # access control: a WebSocket without the token, and a page without ?k=, are refused
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8092/api/events); [ "$code" = 401 ] || { echo "api/events without token returned $code"; rc=1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:8092/api/events?k=$(cat station/.token)"); [ "$code" = 200 ] || { echo "api/events with token returned $code"; rc=1; }
+          # trip-report: keyed chain, truncation and rehash must be detected
+          node tools/trip-report-selftest.js || rc=1
           kill "$(cat station.pid)" "$(cat mock.pid)" 2>/dev/null || true
           if [ "$rc" -ne 0 ]; then tail -n 30 station.log mock.log; fi
           exit $rc

@@ -25,7 +25,7 @@ function arg(name, def) {
   return def;
 }
 if (process.argv.includes('--help') || process.argv.includes('-h')) {
-  console.log('usage: node server.js [--http-port 8080] [--https-port 8443] [--udp-link 47000] [--udp-video 47001] [--bind 0.0.0.0] [--san ip1,ip2]');
+  console.log('usage: node server.js [--http-port 8080] [--https-port 8443] [--udp-link 47000] [--udp-video 47001] [--bind 0.0.0.0] [--san ip1,ip2] [--link-key <file>] [--token <hex>]');
   process.exit(0);
 }
 const CFG = {
@@ -36,11 +36,34 @@ const CFG = {
   bind: arg('bind', '0.0.0.0'),
 };
 const PUBLIC = path.join(__dirname, 'public');
+const REPO = path.join(__dirname, '..');
+const TOKEN_FILE = path.join(__dirname, '.token');
 const CERTS = path.join(__dirname, 'certs');
 const UP_TIMEOUT = 2000;
 
 const t0 = Date.now();
 const log = (...a) => console.log(((Date.now() - t0) / 1000).toFixed(1).padStart(7) + 's', ...a);
+// ---------------------------------------------------------------- link key (docs/PROTOCOL.md 4.1) + browser token (4.4)
+function loadLinkKey(file) {
+  try {
+    const tok = fs.readFileSync(file, 'utf8').trim().split(/\s+/)[0] || '';
+    if (/^[0-9a-fA-F]{64}$/.test(tok)) return Buffer.from(tok, 'hex');
+  } catch (_) { /* reported below */ }
+  return null;
+}
+const LINK_KEY_FILE = arg('link-key', path.join(REPO, 'link.key'));
+const LINK_KEY = loadLinkKey(LINK_KEY_FILE);
+const TOKEN = (() => {
+  const t = arg('token', '');
+  if (t) return String(t);
+  return crypto.randomBytes(16).toString('hex');
+})();
+try { fs.writeFileSync(TOKEN_FILE, TOKEN + '\n', { mode: 0o600 }); fs.chmodSync(TOKEN_FILE, 0o600); } catch (e) { console.error('!! cannot write', TOKEN_FILE, e.message); }
+function tokenOk(t) {
+  if (typeof t !== 'string' || t.length !== TOKEN.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(t), Buffer.from(TOKEN));
+}
+
 process.on('uncaughtException', e => log('!! uncaught', e && e.stack || e));
 process.on('unhandledRejection', e => log('!! unhandled', e && e.stack || e));
 
@@ -106,7 +129,41 @@ let rttMs = null;
 let linkAddr = null, videoAddr = null;
 let lastLink = 0, lastVideo = 0;
 let linkUp = false, videoUp = false;
-const stats = { cmd_in: 0, cmd_fwd: 0, cmd_drop: 0, frames_in: 0, frames_drop: 0, g2g_fwd: 0, tel: 0 };
+const stats = { cmd_in: 0, cmd_fwd: 0, cmd_drop: 0, frames_in: 0, frames_drop: 0, g2g_fwd: 0, g2g_rej: 0, tel: 0, auth_rej: 0, ws_rej: 0 };
+
+// ---------------------------------------------------------------- HMAC framing (docs/PROTOCOL.md 4.1)
+//   wire: <payload> |H <seq> <mac>
+//   mac = hex(HMAC-SHA256(key, chan + "\n" + seq + "\n" + payload))[0..32)   (first 16 bytes)
+//   chans: S>V:link  V>S:link  S>V:video  V>S:video
+// Interop test vector (node and python must agree):
+//   key  = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+//   chan = "S>V:link", seq = 1234567890123, payload = "CMD 7 0.500 0.000 0.100 20 test1 4242"
+//   mac  = 1829cd68e697d85ba4c3a423593dde5e
+function macOf(chan, seq, payload) {
+  return crypto.createHmac('sha256', LINK_KEY).update(chan + '\n' + seq + '\n').update(payload).digest('hex').slice(0, 32);
+}
+const txSeq = { 'S>V:link': BigInt(Date.now()) * 1000n, 'S>V:video': BigInt(Date.now()) * 1000n };
+const rxSeq = { 'V>S:link': 0n, 'V>S:video': 0n };
+function signed(chan, payload) {
+  const seq = ++txSeq[chan];
+  return payload + ' |H ' + seq + ' ' + macOf(chan, seq, payload);
+}
+/** returns the payload string if the datagram is authentic and fresh, else null (and counts the rejection). */
+function verifyDgram(chan, buf) {
+  if (!LINK_KEY) return null;
+  const s = buf.toString('utf8');
+  const i = s.lastIndexOf(' |H ');
+  if (i < 0) { stats.auth_rej++; return null; }
+  const m = /^(\d{1,20}) ([0-9a-f]{32})$/.exec(s.slice(i + 4).trim());
+  if (!m) { stats.auth_rej++; return null; }
+  const payload = s.slice(0, i);
+  const want = Buffer.from(macOf(chan, m[1], payload), 'hex'), got = Buffer.from(m[2], 'hex');
+  if (!crypto.timingSafeEqual(want, got)) { stats.auth_rej++; return null; }
+  const seq = BigInt(m[1]);
+  if (seq <= rxSeq[chan]) { stats.auth_rej++; return null; }
+  rxSeq[chan] = seq;
+  return payload;
+}
 
 // ---------------------------------------------------------------- WebSocket (RFC6455)
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
@@ -134,6 +191,16 @@ const sendJSON = (c, o) => sendText(c, JSON.stringify(o));
 function handshake(req, socket) {
   const u = (req.url || '').split('?')[0];
   const key = req.headers['sec-websocket-key'];
+  // 4.4: a browser sends Origin; it must be the host that served the page (blocks cross-site WebSocket hijacking).
+  const origin = req.headers.origin;
+  if (origin) {
+    let oh = null;
+    try { oh = new URL(origin).host; } catch (_) { /* invalid */ }
+    if (!oh || oh.toLowerCase() !== String(req.headers.host || '').toLowerCase()) {
+      stats.ws_rej++; log('ws refused: Origin', origin, 'Host', req.headers.host);
+      socket.end('HTTP/1.1 403 Forbidden\r\n\r\n'); return;
+    }
+  }
   if (u !== '/ws' || !key || String(req.headers.upgrade || '').toLowerCase() !== 'websocket') {
     socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); return;
   }
@@ -143,9 +210,11 @@ function handshake(req, socket) {
   const c = {
     sock: socket, role: null, id: null, buf: Buffer.alloc(0), frag: null, fragLen: 0, lastPong: Date.now(),
     addr: (req.socket.remoteAddress || '').replace('::ffff:', ''), frames: 0, bytes: 0, fps: 0, kbps: 0, lastFrame: 0,
-    w: 0, h: 0, lastCmd: 0, cmds: 0, cmdHz: 0, subVideo: false, closed: false,
+    w: 0, h: 0, lastCmd: 0, cmds: 0, cmdHz: 0, subVideo: false, closed: false, authed: false,
   };
   clients.add(c);
+  // no hello with a valid token within 5 s: closed (4401)
+  c.authTimer = setTimeout(() => { if (!c.authed) { stats.ws_rej++; closeClient(c, 4401); } }, 5000);
   socket.on('data', d => {
     try { onData(c, d); } catch (e) { log('ws parse error', e.message); closeClient(c, 1002); }
   });
@@ -162,6 +231,7 @@ function closeClient(c, code) {
 function dropClient(c) {
   if (c.closed) return;
   c.closed = true;
+  clearTimeout(c.authTimer);
   clients.delete(c);
   if (c.role) log('ws -', c.role, c.id, c.addr);
 }
@@ -223,15 +293,27 @@ const safeId = (s, def) => (typeof s === 'string' && /^[A-Za-z0-9_.-]{1,24}$/.te
 
 // ---------------------------------------------------------------- browser messages
 function onMessage(c, op, payload) {
-  if (op === 2) return onBinary(c, payload);
+  if (op === 2) return c.authed ? onBinary(c, payload) : undefined;
   let m;
   try { m = JSON.parse(payload.toString('utf8')); } catch (_) { return; }
   if (!m || typeof m !== 'object') return;
+  if (!c.authed && m.type !== 'hello') return;
   switch (m.type) {
     case 'hello': {
+      if (c.authed) return;
+      if (!tokenOk(m.token)) { stats.ws_rej++; log('ws refused: bad token from', c.addr); closeClient(c, 4401); return; }
       const role = ['operator', 'camera', 'mission'].includes(m.role) ? m.role : null;
       if (!role) return;
-      c.role = role; c.id = safeId(m.id, role === 'operator' ? 'ipad1' : role === 'camera' ? 'phone1' : 'tv');
+      const id = safeId(m.id, role === 'operator' ? 'ipad1' : role === 'camera' ? 'phone1' : 'tv');
+      // 4.4: ids are unique per role. A live socket owns its id; a reconnect from the same address may replace
+      // a socket that has gone silent (half-open after a network drop: clients sync every 2 s).
+      for (const o of clients) {
+        if (o === c || o.closed || o.role !== role || o.id !== id) continue;
+        if (o.addr === c.addr && Date.now() - o.lastPong > 4000) closeClient(o, 1000);
+        else { sendJSON(c, { type: 'error', error: 'id in use' }); closeClient(c, 4409); return; }
+      }
+      c.authed = true; clearTimeout(c.authTimer);
+      c.role = role; c.id = id;
       log('ws +', role, c.id, c.addr);
       if (lastMap) sendText(c, lastMap);
       if (lastCov) sendText(c, lastCov);
@@ -251,11 +333,12 @@ function onMessage(c, op, payload) {
       const thr = num(m.throttle, 0, 1, 0), brk = num(m.brake, 0, 1, 0), st = num(m.steer, -1, 1, 0);
       const seq = (num(m.seq, 0, 4294967295, 0)) >>> 0;
       const t = +m.t, id = c.id;
+      const echo = Math.round(num(m.echo, 0, 9007199254740991, 0)); // newest displayed TEL.tv (4.2)
       impaired('cmd', () => {
         let d = Number.isFinite(t) ? Date.now() - t : 0;
         if (!(d >= 0)) d = 0; if (d > 10000) d = 10000;
         stats.cmd_fwd++;
-        sendLink(`CMD ${seq} ${thr.toFixed(3)} ${brk.toFixed(3)} ${st.toFixed(3)} ${Math.round(d)} ${id}`);
+        sendLink(`CMD ${seq} ${thr.toFixed(3)} ${brk.toFixed(3)} ${st.toFixed(3)} ${Math.round(d)} ${id} ${echo}`);
       });
       break;
     }
@@ -273,6 +356,9 @@ function onMessage(c, op, payload) {
     }
     case 'g2g': {
       if (c.role !== 'operator') return;
+      // 4.2: only the controlling operator's glass-to-glass counts (or any operator while nobody controls)
+      const ctl = lastTel && typeof lastTel.op === 'string' ? lastTel.op : '';
+      if (ctl && ctl !== '-' && ctl !== c.id) { stats.g2g_rej++; return; }
       const g = Math.round(num(m.g2g, 0, 60000, NaN));
       if (!Number.isFinite(g)) return;
       const fr = Math.round(num(m.frame, 0, 4294967295, 0)), cam = safeId(m.cam, 'cam');
@@ -305,7 +391,6 @@ function onBinary(c, buf) {
   let h;
   try { h = JSON.parse(buf.toString('utf8', 4, 4 + hl)); } catch (_) { return; }
   c.frames++; c.bytes += buf.length; c.lastFrame = Date.now(); c.w = h.w | 0; c.h = h.h | 0;
-  if (typeof h.cam === 'string') c.id = safeId(h.cam, c.id);
   stats.frames_in++;
   const out = frame(2, buf);
   impaired('video', () => {
@@ -320,12 +405,12 @@ function onBinary(c, buf) {
 const linkSock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
 const videoSock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
 
-function udpSend(sock, addr, str) {
-  if (!addr) return;
-  try { sock.send(str, addr.port, addr.address, () => { }); } catch (_) { }
+function udpSend(sock, addr, chan, str) {
+  if (!addr || !LINK_KEY) return;
+  try { sock.send(signed(chan, str), addr.port, addr.address, () => { }); } catch (_) { }
 }
-const sendLink = s => udpSend(linkSock, linkAddr, s);
-const sendVideo = s => udpSend(videoSock, videoAddr, s);
+const sendLink = s => udpSend(linkSock, linkAddr, 'S>V:link', s);
+const sendVideo = s => udpSend(videoSock, videoAddr, 'S>V:video', s);
 
 function broadcast(str, droppable) {
   const f = frame(1, Buffer.from(str));
@@ -334,15 +419,18 @@ function broadcast(str, droppable) {
 
 linkSock.on('message', (msg, rinfo) => {
   try {
+    const payload = verifyDgram('V>S:link', msg);
+    if (payload === null) return;
+    // only an authenticated datagram may move the return address (4.1)
     linkAddr = { address: rinfo.address, port: rinfo.port };
     lastLink = Date.now();
-    const s = msg.toString('utf8').trim();
+    const s = payload.trim();
     const sp = s.indexOf(' ');
     const verb = sp < 0 ? s : s.slice(0, sp), rest = sp < 0 ? '' : s.slice(sp + 1);
     switch (verb) {
       case 'PING': {
         const p = rest.split(' ');
-        udpSend(linkSock, linkAddr, `PONG ${p[0]} ${p[1] || 0}`);
+        sendLink(`PONG ${p[0]} ${p[1] || 0}`);
         break;
       }
       case 'TEL': {
@@ -388,12 +476,14 @@ linkSock.on('message', (msg, rinfo) => {
 });
 
 videoSock.on('message', (msg, rinfo) => {
+  if (verifyDgram('V>S:video', msg) === null) return;
   videoAddr = { address: rinfo.address, port: rinfo.port };
   lastVideo = Date.now();
 });
 
 for (const [s, name, port] of [[linkSock, 'link', CFG.udpLink], [videoSock, 'video', CFG.udpVideo]]) {
   s.on('error', e => log('!! udp', name, e.message));
+  if (!LINK_KEY) log('!! no usable link key at ' + LINK_KEY_FILE + ' (64 hex chars): the vehicle link is DISABLED. Run scripts/gen-link-key.sh');
   s.bind(port, CFG.bind, () => log(`UDP ${name} listening on ${CFG.bind}:${port}`));
 }
 
@@ -410,7 +500,7 @@ function statusObj() {
     type: 'status', link_up: linkUp, video_up: videoUp, rtt_ms: rttMs, cameras: cams, operators: ops,
     impair: Object.assign({}, impair), t: now,
     mission_count: [...clients].filter(c => c.role === 'mission').length,
-    counters: Object.assign({}, stats),
+    counters: Object.assign({}, stats), auth_rej: stats.auth_rej, key_ok: !!LINK_KEY,
   };
 }
 function broadcastStatus() { broadcast(JSON.stringify(statusObj())); }
@@ -450,6 +540,10 @@ function handler(req, res) {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({ ips: lanIPs().map(i => i.ip), httpsPort: CFG.httpsPort, httpPort: CFG.httpPort, t: Date.now() }));
       return;
+    }
+    if (u === '/api/events' || u === '/api/report') {
+      const k = new URL(req.url, 'http://x').searchParams.get('k') || req.headers['x-tether-token'] || '';
+      if (!tokenOk(String(k))) { res.writeHead(401, { 'Content-Type': 'text/plain' }); res.end('token required (?k=)'); return; }
     }
     if (u === '/api/events') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -512,12 +606,13 @@ setTimeout(() => {
   for (const h of hosts) {
     console.log(`  [${(ips.find(i => i.ip === h) || { name: 'lo' }).name}]`);
     if (cert) {
-      console.log(`    operator (iPad)  https://${h}:${CFG.httpsPort}/operator.html`);
-      console.log(`    camera  (phone)  https://${h}:${CFG.httpsPort}/camera.html`);
-      console.log(`    mission (TV)     https://${h}:${CFG.httpsPort}/mission.html`);
-    } else console.log(`    http://${h}:${CFG.httpPort}/   (no HTTPS: phone camera and tilt need it)`);
+      console.log(`    operator (iPad)  https://${h}:${CFG.httpsPort}/operator.html?k=${TOKEN}`);
+      console.log(`    camera  (phone)  https://${h}:${CFG.httpsPort}/camera.html?k=${TOKEN}`);
+      console.log(`    mission (TV)     https://${h}:${CFG.httpsPort}/mission.html?k=${TOKEN}`);
+    } else console.log(`    http://${h}:${CFG.httpPort}/?k=${TOKEN}   (no HTTPS: phone camera and tilt need it)`);
   }
-  console.log(`  laptop (no cert prompt)  http://localhost:${CFG.httpPort}/`);
+  console.log(`  laptop (no cert prompt)  http://localhost:${CFG.httpPort}/?k=${TOKEN}`);
+  console.log(`  session token: ${TOKEN}  (also in ${TOKEN_FILE}); every page needs ?k=<token>. Behind lan-proxy use https://<windows-ip>:9443/...?k=${TOKEN}`);
   console.log(L);
   console.log('  !! FIRST TIME ON EACH DEVICE: the certificate is self-signed.');
   console.log('  !! Open the https:// URL, tap "Advanced" -> "Proceed / Visit this website".');

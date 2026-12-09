@@ -63,6 +63,9 @@ double tether_ray_poly(const tvec2_t *poly, int n, double x, double y, double hd
 /* Distance along heading to the nearest obstacle inside the lane corridor. */
 double tether_ray_obstacles(const tether_world_t *w, double x, double y, double hdg,
                             double half_width, double max_range);
+/* Path length along the arc until the point leaves the polygon (geofence). */
+double tether_arc_poly(const tvec2_t *poly, int n, double x, double y, double hdg,
+                       double curvature, double max_range);
 /* Path length along the arc of constant curvature (1/m, + = left) until the car
  * footprint touches an obstacle; max_range if none (0 if already touching). */
 double tether_arc_obstacles(const tether_world_t *w, double x, double y, double hdg,
@@ -163,6 +166,10 @@ typedef struct {
     uint32_t g2g_n, up_n;
     uint8_t  valid;               /* both paths have fresh samples */
     double   trend_ms_s;          /* slope of the total over the last second */
+    double   sum_ms;              /* client-reported g2g_p95 + up_p95 */
+    double   loop_ms, loop_age_ms;/* car-measured operator loop (echo), p95 */
+    double   rtt_ms, rtt_age_ms;  /* car-measured station round trip */
+    uint8_t  floor;               /* 0 none, 1 total floored at loop, 2 at rtt */
 } tether_latency_t;
 
 /* ------------------------------------------------------------------ */
@@ -199,6 +206,8 @@ typedef struct {
 
 /* v·t + v²/(2a) <= d   ->   v = a·(-t + sqrt(t² + 2d/a)) */
 double tether_vmax_for(double d_free, double t_lat_s, double a_brake);
+/* StVFernLV Annex 1 no. 2.6.3 adapted speed (see docs/PROTOCOL.md 4.3). */
+double tether_regulatory_vmax(double v_cap, double lat_sum_ms);
 /* Stopping distance for v under total delay t and deceleration a. */
 double tether_stop_dist(double v, double t_lat_s, double a_brake);
 
@@ -223,12 +232,22 @@ void tsha256_update(tsha256_t *c, const void *data, size_t n);
 void tsha256_final(tsha256_t *c, uint8_t out[32]);
 void tsha256_hex(const void *data, size_t n, char out[65]);
 
+/* HMAC-SHA256 and hex helpers */
+void thmac_sha256(const uint8_t *key, size_t klen, const void *msg, size_t mlen, uint8_t out[32]);
+void thex(const uint8_t *in, size_t n, char *out);
+int  tether_load_key(const char *path, uint8_t key[32]);   /* 64 hex chars -> 32 bytes */
+
 /* Line format: seq|t_ms|type|detail|prev_hash|hash
- * hash = sha256("seq|t_ms|type|detail|prev_hash") */
-int  tether_chain_line(uint32_t seq, uint64_t t_ms, const char *type, const char *detail,
-                       const char prev[65], char hash_out[65], char *line, size_t len);
-/* Verify a whole log. Returns number of valid lines; *bad_line = first bad (1-based) or 0. */
-int  tether_chain_verify_file(const char *path, int *bad_line, char *err, size_t errlen);
+ * hash = HMAC-SHA256(key, "seq|t_ms|type|detail|prev_hash") (plain SHA-256 if key == NULL).
+ * Head record (after every event): "seq hash HMAC(key, "head|seq|hash")". */
+int  tether_chain_line(const uint8_t *key, uint32_t seq, uint64_t t_ms, const char *type,
+                       const char *detail, const char prev[65], char hash_out[65], char *line, size_t len);
+int  tether_chain_head(const uint8_t *key, uint32_t seq, const char hash[65], char *out, size_t len);
+/* Verify a log: consecutive seq from 1, chained (keyed) hashes, and, with a head
+ * file, that the log ends exactly at the authenticated head (truncation).
+ * Returns valid lines; *bad_line = first bad (1-based) or 0. */
+int  tether_chain_verify_file(const char *path, const uint8_t *key, const char *head_path,
+                              int *bad_line, char *err, size_t errlen);
 
 /* ------------------------------------------------------------------ */
 /* Time helpers                                                        */
@@ -313,6 +332,8 @@ typedef struct {
     double   max_jitter_us;
     tether_anticip_t anticip;
     uint32_t collisions;     /* contacts with obstacles or the approved-area boundary */
+    double   lat_sum_ms;     /* measured g2g + command latency incl. constants (Annex 1 2.1.2) */
+    double   v_adapt;        /* StVFernLV Annex 1 2.6.3 adapted speed, m/s (enforced) */
 } tether_status_t;
 
 /* src_pid + lseq make retries idempotent: the recorder drops a replay. */
@@ -335,7 +356,7 @@ typedef struct {
                                only envelope + MRM ever connect to the vehicle channel) */
 } tether_mrm_status_t;
 
-typedef struct { tmsg_hdr_t hdr; uint8_t path; float ms; } tmsg_lat_report_t; /* path 0 = g2g, 1 = up */
+typedef struct { tmsg_hdr_t hdr; uint8_t path; float ms; } tmsg_lat_report_t; /* path 0 g2g, 1 up, 2 loop, 3 rtt */
 
 /* Envelope -> MRM heartbeat pulse value encoding */
 #define TETHER_HB_VALUE(mode, reason, armed) (((mode) & 0xff) | (((reason) & 0xff) << 8) | (((armed) & 1) << 16))

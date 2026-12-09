@@ -1,0 +1,66 @@
+# Security and safety audit (2026-12-10)
+
+This file records an external review of Tether and the audit of every claim in it, before anything was fixed.
+
+## Method
+
+- Two independent audits verified each claim in the external review:
+  - our own probes: C programs against `qnx/src/core`, live UDP packets to the host build of all seven processes, and the real `tether-verify`;
+  - a separate auditor that was given the code and the claims, but not our conclusions.
+- Both then hunted for new flaws of the same classes.
+- The regulation citations were checked against the official StVFernLV text at gesetze-im-internet.de (`/stvfernlv/anlage_1.html`; BGBl. 2025 I Nr. 176).
+- Fixes and their re-validation are listed at the end. Every fix has a test that fails without it.
+
+## Verdicts on the review's claims
+
+| # | Claim | Verdict | Evidence |
+|---|---|---|---|
+| 1 | Non-numeric input turns the limiter off: one `CMD 1 1 0 0 nan id` gives `v_max = NaN` and full throttle passes | **TRUE as a defect, and worse than stated. The exploit wording is overstated.** | `%lf` accepts `nan`/`inf`; the latency window filter `ms < 0 \|\| ms > 60000` lets NaN through; NaN comparisons are false, so the clamp passes the operator command. Live probes on the host build: 4 s of NaN commands took `v_max = nan`, mode NORMAL and 0 → 10.9 m/s with `src=OPERATOR`; a sustained stream reached **118 km/h**, beyond the 80 km/h cap, left the geofence, and produced **no latency MRM**, because `latency > 600 ms` is false for NaN. Also: `G2G nan` on the video path does the same; `throttle = nan` makes the vehicle state NaN permanently (MRM cannot recover); TEL then contains `nan`, which is invalid JSON, so the operator UI goes blind. **Overstated:** a *single* packet poisons `v_max` only intermittently (0–4 of ~23 frames; qsort with NaN is order-dependent), and `tether-link` uses a connected UDP socket, so packets from another source port are dropped by the kernel (verified). The attacker must spoof the station's address and port or control the station. The browser → station path filters non-finite values. |
+| 2 | Link unauthenticated; browser clients choose their role; a mission client can raise the stop threshold to 5 s | **TRUE** | Plain UDP; `hello` takes any role; no Origin check. `INJECT lat_mrm 5000` and `INJECT cam_range 200` were accepted (`CONFIG: MRM latency threshold 5000 ms`, `camera range 200 m`), the second lifting `v_max` on open road from 62 to 80 km/h. |
+| 3 | The car trusts client-reported latency; floor at RTT/2 | **PARTLY TRUE** | The uplink already adds a vehicle-measured RTT/2, but `op_delay` is additive, so a negative value (raw UDP) cancels it: probe `op_delay = -1e9` lowered the total 230 → 210 ms. Glass-to-glass is entirely browser-reported: probe `g2g = 0` lowered the total to 90 ms and raised `v_max`. |
+| 4 | Hash chain accepts truncation and is not keyed | **TRUE** | `tether-verify` reported "chain intact" for a log truncated to 5 lines, for an **empty** log, and for a log with event 3 rewritten to "FORGED: nothing happened here" and every hash recomputed (plain SHA-256). |
+| 5 | Stale counts (88 unit, 27 e2e; real 96 and 39); RESULTS overstates "never left the envelope" | **TRUE** | `make test`: 96 passed. Host e2e: 39 PASS. README and SUBMISSION still said 88/27. The RESULTS headline said "never left the envelope" above a table with 8.23 and 13.65 m/s max excess, which is allowed by the I3 tolerance but is not "never". |
+| 6 | StVFernLV Annex 1 §2.6.1 requires an adapted speed at high latency | **TRUE** | §2.6.1: at high latency an adapted speed must be calculated and displayed. §2.6.3 defines it as the speed giving the same travel delay as a 0.2 s sum of glass-to-glass and control-command latency (the §2.6.4 table matches `v × 0.2 / t_sum`). §2.6.5: alert the driver when the sum exceeds 0.2 s. §3.3.2: the vehicle must reach a minimal-risk condition on its own. §3.11.3: secure and encrypt with open state-of-the-art standards ("for example TLS 1.3"), with certificates for mutual authentication. |
+
+## New flaws found by the audit
+
+| Sev. | Flaw | Reproduced |
+|---|---|---|
+| High | NaN/inf accepted on every numeric input (command, G2G, latency resource manager, INJECT); NaN vehicle state is unrecoverable; TEL emits invalid JSON | yes |
+| High | Cross-station latency spoofing: g2g samples accepted from any operator client; spamming `g2g: 0` keeps the window fresh, so a dead camera no longer causes the video-loss MRM | code |
+| High | Control hijack: operator ids chosen by the client; a second client using the controller's id gets its `cmd`/`arm`/`handover` relayed | yes |
+| Medium | Geofence distance uses a straight ray only; turning into the boundary at full throttle breached it at 5.1 m/s | yes |
+| Medium | Recorder dedupe uses client-supplied `src_pid`/`lseq`; a forged record with the envelope's pid suppressed later envelope events | yes |
+| Medium | `ARM_REJECTED` per datagram with no rate limit fills the log (855 KB/10 s) and the event queue drops events silently | yes |
+| Medium | No WebSocket authentication or Origin check: any web page the operator opens can act as mission | yes |
+| Medium | Any datagram to the station's UDP ports redirects its link/video return address (commands go to the attacker; forged TEL/EVT/MAP reach the browsers) | yes |
+| Low | JSON injection into TEL through the unescaped station id (needs spoofed UDP; the station sanitizes ids) | yes |
+| Low | `/dev/tether/latency` created mode 0666; vehicle authorisation fails open when the kernel credential lookup fails | code |
+| Low | IPC message length not checked; a new station id can evict the controller's slot (spurious link-loss MRM); `g_rtt` never expires | code |
+
+Checked and clean: path traversal in the station's static file server; XSS in the mission, operator and trip-report pages (they use `textContent` or escaping); the ESP32 firmware rejects non-finite input.
+
+## Fixes and re-validation
+
+Every fix was re-validated with the same probes that confirmed the flaw. The probe holds the link key, the strongest attacker position (a compromised station). Unit tests that encode each attack are in `qnx/tests/test_core.c`; each was checked to fail on the unfixed code.
+
+| Flaw | Fix | Re-validation (same probe, fixed build) |
+|---|---|---|
+| NaN/inf/negative input (claim 1 and the new NaN findings) | `isfinite` and range checks at every boundary (`tether-link` fields, `tether-video` G2G, latency observer, INJECT, envelope IPC). In the core, non-finite or negative delay gives `v_max = 0`, a non-finite operator command means stop, the vehicle model brakes instead of integrating NaN, and telemetry never prints a non-finite number | signed `CMD … nan`, `throttle = nan`, `G2G nan`, `op_delay = -1e9`: the command or sample is dropped, the car never moves, the stream goes stale and an MRM follows; no NaN in telemetry. Unit tests: 11 checks (`test_audit_nonfinite`) |
+| Unauthenticated link (claim 2), return-address hijack, JSON injection | HMAC-SHA256 on every UDP datagram, direction- and channel-bound, with monotonic anti-replay (`docs/PROTOCOL.md` 4.1). Without the key the link refuses to run. Station ids are restricted to `[A-Za-z0-9_-]{1,15}` and JSON-escaped | unsigned and bad-MAC streams: 282 datagrams rejected, car unaffected; replayed signed command: 90 rejected; key missing: `FATAL … refusing to run an unauthenticated link`; quoted id rejected, TEL stays valid |
+| Configuration loosening (claim 2) | `INJECT cam_range` and `lat_mrm` accepted only in the tightening direction (≤ defaults) | `CONFIG_REJECTED … (may tighten, never loosen)`, `v_max` unchanged |
+| Client-reported latency (claim 3) | Car-side operator loop (the operator echoes the vehicle's own timestamp) and the car-measured round trip floor the total; a negative `op_delay` is rejected. RTT expires after 2 s | a client reporting 0 ms lowers the total only to the car's own measurement (230 → 142 ms on localhost, where the real loop is 52 ms; `floor = "loop"`). **The floor is exactly as strong as what the car can measure; display latency at the operator cannot be measured by the car** |
+| Hash chain truncation, unkeyed (claim 4), NUL junk, deletion | HMAC-SHA256 chain with a per-device key, an authenticated head record after every event, consecutive-seq check, NUL rejection. A recorder that finds a failed or deleted log preserves it and starts a new chain with a record of the failure | unit tests: truncated, emptied, re-hashed (plain SHA-256 and a different key), edited, NUL-junk and head-missing logs are all rejected (`test_hash_chain`) |
+| Recorder event forgery/suppression | Only uid 1101 may append (QNX); dedupe uses the kernel's sender pid | code + secure-image run |
+| ARM flood | `ARM_REJECTED` at most once per second with a suppressed count | code |
+| Controller slot eviction, IPC length | The controlling station is never evicted; every IPC message is length-checked | code |
+| Geofence curvature | Fence distance also along the current arc and along the tightest arc allowed at this speed, both directions | closed-loop unit test: parallel to the edge at 15 m/s, full left and full throttle, the car never leaves the area; **without the fix the same test leaves at 4.6 m/s**, matching the auditor's 5.1 m/s |
+| `/dev/tether/latency` 0666, fail-open authorisation | Mode 0664, owner 1103, group 1102 (writers); on QNX the vehicle refuses actuation if the kernel cannot identify the sender | code + secure-image run |
+| Stale counts and overstated claims (claim 5) | README/SUBMISSION counts regenerated from real runs; matrix wording changed to what I3 actually checks | this document and the regenerated README/RESULTS |
+| Regulation (claim 6) | The StVFernLV Annex 1 §2.6.3 adapted speed is computed, **enforced** (`v_max = min(physics envelope, v_adapt)`) and displayed next to Tether's own limit; §2.6.5 alert when the sum exceeds 0.2 s | unit tests reproduce the official §2.6.4 table (80 → 64 km/h and 50 → 40 km/h at 0.25 s) |
+
+### Still open (stated, not claimed)
+
+- **Not TLS 1.3 with certificates.** §3.11.3 asks for state-of-the-art encryption (for example TLS 1.3) with certificates for mutual authentication. Tether's link is now authenticated and replay-protected (HMAC-SHA256, pre-shared key), but **not encrypted and not certificate-based**. The browser side uses HTTPS with a self-signed certificate plus a session token. A production link needs DTLS 1.3 or TLS 1.3 with mutual certificates.
+- **The anti-replay window after a receiver restart.** The first authenticated datagram after a restart sets the sequence baseline, so a captured datagram replayed into that first moment would be accepted once.
+- **The ESP32 car link** (`V` packets) is not authenticated; the firmware's own 250 ms failsafe still applies.

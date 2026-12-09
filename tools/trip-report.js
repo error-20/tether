@@ -2,10 +2,12 @@
 'use strict';
 /*
  * Teleoperation Safety Trip Report (StVFernLV profile).
- *   CLI:    node tools/trip-report.js <events.log> [-o report.html]
+ *   CLI:    node tools/trip-report.js <events.log> [--key recorder.key --head events.head] [-o report.html]
  *   Module: const { buildReport, verifyChain } = require('./trip-report'); buildReport({events, tel, cov, map, generatedAt, chain})
  * The CLI reads the recorder's raw hash-chained log (`seq|t_ms|type|detail|prev_hash|hash`) and verifies the
- * chain itself (sha256 of "seq|t_ms|type|detail|prev_hash"). Zero dependencies.
+ * chain itself. Without --key it is an UNKEYED structural check (sha256 of "seq|t_ms|type|detail|prev_hash"): it
+ * cannot prove authenticity. With --key <recorder.key> --head <events.head> it verifies the keyed HMAC chain,
+ * consecutive seq from 1 and the authenticated head (docs/PROTOCOL.md 4.6). Zero dependencies.
  */
 const fs = require('fs');
 const crypto = require('crypto');
@@ -21,21 +23,58 @@ function parseLine(line) {
   return { seq: +f[0], t: +f[1], type: f[2], detail: f.slice(3, f.length - 2).join('|'), prev, hash, payload: line.slice(0, line.lastIndexOf('|')) };
 }
 
-function verifyChain(text) {
+/** Recorder key file: 64+ hex chars (first token) or raw bytes. */
+function loadKey(file) {
+  const raw = fs.readFileSync(file);
+  const tok = raw.toString('utf8').trim().split(/\s+/)[0] || '';
+  if (/^[0-9a-fA-F]{32,}$/.test(tok) && tok.length % 2 === 0) return Buffer.from(tok, 'hex');
+  return raw;
+}
+const hmac = (key, s) => crypto.createHmac('sha256', key).update(s).digest('hex');
+const eqHex = (a, b) => a.length === b.length && crypto.timingSafeEqual(Buffer.from(a.toLowerCase()), Buffer.from(b.toLowerCase()));
+
+/**
+ * verifyChain(text, {key?: Buffer, head?: string})
+ *  - with key: HMAC-SHA256 chain, seq consecutive from 1, and (with head) the last line must equal the
+ *    authenticated head "seq hash hmac(key,'head|'+seq+'|'+hash)": detects truncation, an empty log and rehashing.
+ *  - without key: structural check only (plain SHA-256 chain of the old format). NOT authentic: anyone can recompute it.
+ * result.authenticated is true only if key AND head were verified.
+ */
+function verifyChain(text, opts) {
+  opts = opts || {};
+  const key = opts.key || null;
   const lines = text.split(/\r?\n/).filter(l => l.trim().length);
   const events = [];
-  let prev = ZERO, bad = null;
+  let prev = ZERO, bad = null, lastSeq = 0;
   for (let i = 0; i < lines.length; i++) {
     const e = parseLine(lines[i]);
     if (!e) { bad = bad || { line: i + 1, why: 'malformed line' }; continue; }
     if (!bad) {
       if (e.prev !== prev) bad = { line: i + 1, why: 'prev_hash does not match previous line' };
-      else if (sha256(e.payload) !== e.hash) bad = { line: i + 1, why: 'hash mismatch (line altered)' };
+      else if (key && e.seq !== lastSeq + 1) bad = { line: i + 1, why: 'seq not consecutive (expected ' + (lastSeq + 1) + ')' };
+      else if (key ? !eqHex(hmac(key, e.payload), e.hash) : sha256(e.payload) !== e.hash) bad = { line: i + 1, why: key ? 'keyed hash mismatch (line altered, or wrong key)' : 'hash mismatch (line altered, or the log is keyed: pass --key and --head)' };
     }
-    prev = e.hash;
+    lastSeq = e.seq; prev = e.hash;
     events.push({ seq: e.seq, t: e.t, type: e.type, detail: e.detail, hash: e.hash });
   }
-  return { ok: !bad && events.length > 0, bad, count: events.length, finalHash: events.length ? events[events.length - 1].hash : ZERO, events };
+  const res = { keyed: !!key, authenticated: false, headChecked: false, bad, count: events.length, finalHash: events.length ? events[events.length - 1].hash : ZERO, events, notes: [] };
+  if (!events.length && !bad) bad = res.bad = { line: 0, why: 'empty log (an empty log proves nothing; possible truncation)' };
+  if (key) {
+    if (opts.head == null) res.notes.push('no head file given: truncation of the tail cannot be detected');
+    else {
+      const h = String(opts.head).trim().split(/\s+/);
+      const okMac = h.length >= 3 && h[2].length >= 32 && /^[0-9a-fA-F]+$/.test(h[2]) &&
+        hmac(key, 'head|' + h[0] + '|' + h[1]).toLowerCase().startsWith(h[2].toLowerCase());
+      if (!okMac) bad = bad || { line: 0, why: 'head file is not authentic (bad MAC or format)' };
+      else if (!events.length || String(lastSeq) !== h[0] || !eqHex(events[events.length - 1].hash, h[1])) {
+        bad = bad || { line: events.length, why: 'log does not end at the authenticated head (seq ' + h[0] + '): truncated or replaced' };
+      } else res.headChecked = true;
+      res.bad = bad;
+    }
+  } else res.notes.push('unkeyed structural check only - authenticity NOT verified');
+  res.ok = !bad && events.length > 0 && (!key || res.headChecked);
+  res.authenticated = !!key && res.headChecked && !bad;
+  return res;
 }
 
 const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -92,9 +131,10 @@ function buildReport(o) {
   const K = analyse(events), c = o.chain;
   const vin = K.stops.map(s => s.v).filter(v => v != null);
   let chainHtml;
-  if (c && c.ok) chainHtml = `<span class="ok">VERIFIED</span> ${c.count} records, hash chain intact`;
+  if (c && c.authenticated) chainHtml = `<span class="ok">AUTHENTICATED</span> ${c.count} records: keyed HMAC chain, consecutive seq from 1, last line matches the authenticated head`;
+  else if (c && c.ok) chainHtml = `<span class="warn">STRUCTURE ONLY</span> ${c.count} records: unkeyed structural check only, authenticity NOT verified (anyone can recompute this chain; use --key and --head)`;
   else if (c) chainHtml = `<span class="bad">CHAIN BROKEN</span> first bad line ${c.bad ? c.bad.line + ' (' + esc(c.bad.why) + ')' : '?'} of ${c.count}`;
-  else chainHtml = '<span class="warn">NOT VERIFIED HERE</span> events were relayed by the station; verify the original log on the vehicle with <code>tether-verify</code>';
+  else chainHtml = '<span class="warn">NOT VERIFIED HERE</span> events were relayed by the station; verify the original log with <code>tether-verify -k recorder.key -H events.head</code> or <code>node tools/trip-report.js --key ... --head ...</code>';
   const finalHash = c ? c.finalHash : (events.length ? events[events.length - 1].hash : '');
   const kpi = (v, l) => `<div class="k"><b>${v}</b><span>${l}</span></div>`;
   const mrmRows = Object.keys(K.mrm).length ? Object.entries(K.mrm).map(([r, n]) => `<tr><td>${esc(r)}</td><td class="n">${n}</td></tr>`).join('') : '<tr><td colspan="2" class="dim">none</td></tr>';
@@ -139,21 +179,32 @@ ${kpi(K.stops.length ? mean(K.stops.map(s => s.m)).toFixed(1) + ' / ' + Math.max
 </body></html>`;
 }
 
-module.exports = { buildReport, verifyChain, analyse };
+module.exports = { buildReport, verifyChain, analyse, loadKey };
 
 if (require.main === module) {
   const a = process.argv.slice(2);
-  let out = null, file = null;
-  for (let i = 0; i < a.length; i++) { if (a[i] === '-o' || a[i] === '--out') out = a[++i]; else if (!file) file = a[i]; }
-  if (!file) { console.error('usage: node tools/trip-report.js <events.log> [-o report.html]'); process.exit(2); }
-  let text;
+  let out = null, file = null, keyF = null, headF = null;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] === '-o' || a[i] === '--out') out = a[++i];
+    else if (a[i] === '--key') keyF = a[++i];
+    else if (a[i] === '--head') headF = a[++i];
+    else if (!file) file = a[i];
+  }
+  if (!file) { console.error('usage: node tools/trip-report.js <events.log> [--key recorder.key --head events.head] [-o report.html]'); process.exit(2); }
+  let text, key = null, head = null;
   try { text = fs.readFileSync(file, 'utf8'); } catch (e) { console.error('cannot read ' + file + ': ' + e.message); process.exit(2); }
-  const v = verifyChain(text);
+  try { if (keyF) key = loadKey(keyF); } catch (e) { console.error('cannot read key ' + keyF + ': ' + e.message); process.exit(2); }
+  try { if (headF) head = fs.readFileSync(headF, 'utf8'); } catch (e) { console.error('cannot read head ' + headF + ': ' + e.message); process.exit(2); }
+  if (headF && !key) { console.error('--head needs --key'); process.exit(2); }
+  const v = verifyChain(text, { key, head });
   const html = buildReport({ events: v.events, chain: v, generatedAt: Date.now(), source: file });
   out = out || file.replace(/\.[^.\\/]*$/, '') + '-report.html';
   fs.writeFileSync(out, html);
-  if (v.ok) console.log(`chain OK: ${v.count} records, final hash ${v.finalHash}`);
-  else console.log(`CHAIN BROKEN: first bad line ${v.bad ? v.bad.line + ' (' + v.bad.why + ')' : '?'} of ${v.count}`);
+  if (v.authenticated) console.log(`AUTHENTICATED: ${v.count} records, keyed chain OK, matches the authenticated head, final hash ${v.finalHash}`);
+  else if (v.ok) console.log(`chain structure OK: ${v.count} records, final hash ${v.finalHash}`);
+  else if (!v.bad) console.log(`INCOMPLETE: keyed chain of ${v.count} records is consistent, but without --head the end of the log is not authenticated`);
+  else console.log(`CHAIN BROKEN: ${v.bad ? (v.bad.line ? 'line ' + v.bad.line + ': ' : '') + v.bad.why : '?'} (${v.count} records read)`);
+  for (const n of v.notes) console.log((v.ok && !v.authenticated ? 'WARNING: ' : 'note: ') + n);
   console.log('report written to ' + out);
   process.exit(v.ok ? 0 : 1);
 }

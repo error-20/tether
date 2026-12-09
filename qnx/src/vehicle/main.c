@@ -13,6 +13,7 @@
 #include "tether.h"
 #include "tipc.h"
 #include <errno.h>
+#include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -103,13 +104,25 @@ int main(int argc, char **argv)
             continue;
         }
 
+        if (n < (int)sizeof(tmsg_hdr_t) || (m.hdr.type == TMSG_ACTUATE && n < (int)sizeof(tmsg_actuate_t))) {
+            tipc_error(srv, info.rcvid, EINVAL); continue;
+        }
         switch (m.hdr.type) {
         case TMSG_ACTUATE:
+#ifdef __QNXNTO__
+            /* Fail closed: if the kernel cannot tell us who is asking, refuse. */
+            if (strict && info.euid != TETHER_UID_CTL) {
+#else
             if (strict && info.euid != -1 && info.euid != TETHER_UID_CTL) {
+#endif
                 if ((rejected++ % 100) == 0)
                     tlog("REJECTED actuator command from pid %d uid %d (not a safety process)", info.pid, info.euid);
                 tipc_error(srv, info.rcvid, EPERM);
                 break;
+            }
+            if (!isfinite(m.act.act.accel) || !isfinite(m.act.act.steer)) {
+                /* a non-finite actuation is a fault in the sender: brake */
+                m.act.act.accel = -prof.a_brake_max; m.act.act.steer = st.steer;
             }
             if (m.act.act.src == SRC_MRM) last_mrm_ns = now;
             if (m.act.act.src == SRC_MRM || now - last_mrm_ns > 100000000ull) {

@@ -22,7 +22,7 @@
 
   <SLM:component name="tether-recorder">
     <SLM:command>/data/tether/bin/tether-recorder</SLM:command>
-    <SLM:args>-f /data/tether/log/events.log -U 1103</SLM:args>
+    <SLM:args>-f /data/tether/log/events.log -k /data/tether/keys/recorder.key -U 1103</SLM:args>
     <SLM:stdout>/data/tether/log/recorder.out</SLM:stdout>
     <SLM:stderr>/data/tether/log/recorder.out</SLM:stderr>
     <SLM:waitfor wait="pathname">/dev/name/local/tether/recorder</SLM:waitfor>
@@ -72,7 +72,7 @@
   <SLM:component name="tether-link">
     <SLM:depend state="stateless">tether-envelope</SLM:depend>
     <SLM:command>/data/tether/bin/tether-link</SLM:command>
-    <SLM:args>-s /data/tether/station.conf -U 1102</SLM:args>
+    <SLM:args>-s /data/tether/station.conf -k /data/tether/link.key -U 1102</SLM:args>
     <SLM:stdout>/data/tether/log/link.out</SLM:stdout>
     <SLM:stderr>/data/tether/log/link.out</SLM:stderr>
     <SLM:repair>restart</SLM:repair>
@@ -81,7 +81,7 @@
   <SLM:component name="tether-video">
     <SLM:depend state="stateless">tether-latency</SLM:depend>
     <SLM:command>/data/tether/bin/tether-video</SLM:command>
-    <SLM:args>-s /data/tether/station.conf -U 1102</SLM:args>
+    <SLM:args>-s /data/tether/station.conf -k /data/tether/link.key -U 1102</SLM:args>
     <SLM:stdout>/data/tether/log/video.out</SLM:stdout>
     <SLM:stderr>/data/tether/log/video.out</SLM:stderr>
     <SLM:repair>restart</SLM:repair>

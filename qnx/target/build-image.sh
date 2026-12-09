@@ -29,6 +29,16 @@ STAGE="$VM/stage"
 mkdir -p "$VM/local/snippets" "$STAGE"
 cp "$BIN"/* "$STAGE/"
 cp "$HERE/slm-tether.xml" "$HERE/tether-start.sh" "$HERE/station.conf" "$HERE/esp32.conf" "$STAGE/"
+# Keys (docs/PROTOCOL.md 4.1 and 4.6). The link key is shared with the station
+# (<repo>/link.key, gitignored). The recorder's device key is provisioned per
+# image here, because in the secure image the recorder may not open /dev/urandom.
+ROOT="$(cd "$REPO/.." && pwd)"
+[ -f "$ROOT/link.key" ] || { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' 
+' > "$ROOT/link.key"; chmod 600 "$ROOT/link.key"; echo "created $ROOT/link.key"; }
+cp "$ROOT/link.key" "$STAGE/link.key"
+[ -f "$VM/recorder.key" ] || { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' 
+' > "$VM/recorder.key"; chmod 600 "$VM/recorder.key"; }
+cp "$VM/recorder.key" "$STAGE/recorder.key"
 SECPOL="${SECPOL:-no}"
 if [ "$SECPOL" != no ]; then
   # One security type per process: tether-envelope -> tether_envelope_t
@@ -47,6 +57,9 @@ cat > "$VM/local/snippets/data_files.custom" <<EOF
 [type=dir uid=0 gid=0 perms=755] tether
 [type=dir uid=0 gid=0 perms=755] tether/bin
 [type=dir uid=1103 gid=1103 perms=755] tether/log
+[type=dir uid=1103 gid=1103 perms=700] tether/keys
+[uid=1103 gid=1103 perms=600] tether/keys/recorder.key=$STAGE/recorder.key
+[uid=0 gid=1102 perms=640] tether/link.key=$STAGE/link.key
 [uid=0 gid=0 perms=755] tether/bin/tether-vehicle=$STAGE/tether-vehicle
 [uid=0 gid=0 perms=755] tether/bin/tether-envelope=$STAGE/tether-envelope
 [uid=0 gid=0 perms=755] tether/bin/tether-mrm=$STAGE/tether-mrm

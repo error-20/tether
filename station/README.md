@@ -5,14 +5,22 @@ Node 18+, **no npm dependencies**. Carries video, commands and telemetry between
 ## Run
 
 ```
+sh scripts/gen-link-key.sh              # once: creates <repo>/link.key (the HMAC key shared with the vehicle; gitignored)
 node station/server.js                  # HTTPS :8443, HTTP :8080, UDP link :47000, UDP video :47001
-node tools/mock-vehicle.js              # optional: fake vehicle, no QNX needed
+node tools/mock-vehicle.js              # optional: fake vehicle, no QNX needed (same key)
 ```
 
-Flags: `--https-port 8443 --http-port 8080 --udp-link 47000 --udp-video 47001 --bind 0.0.0.0`.
+Flags: `--https-port 8443 --http-port 8080 --udp-link 47000 --udp-video 47001 --bind 0.0.0.0 --link-key <file> --token <hex>`.
+
+## Security (docs/PROTOCOL.md section 4, docs/AUDIT.md)
+
+* **Link authentication.** Every UDP datagram, in both directions and on both channels, carries `|H <seq> <mac>` (HMAC-SHA256 with `link.key`, per-channel monotonic seq). The station drops unsigned, forged or replayed datagrams, counts them (`auth_rej` in the `status` message) and moves its vehicle return address only after a valid MAC. With no usable key the vehicle link stays disabled and the log says so.
+* **Browser access.** The station creates a random session token at start-up (or takes `--token`) and writes it to `station/.token` (mode 600, gitignored). Open the URLs it prints: they end in `?k=<token>`. The pages remember the token and keep it in links between pages; the `hello` message must carry it, otherwise the socket is closed with code 4401. `/api/events` and `/api/report` need the token as well (`?k=`). A WebSocket whose `Origin` is not the page's own host is refused, and a connected id cannot be reused by another client (`id in use`).
+* **Latency.** The operator page echoes the newest TEL `tv` in every command so the car can time the whole loop itself; the station accepts `g2g` only from the operator in control. `tools/autodrive.js` and `tools/impairment-matrix.js` read the token from `station/.token` (or `--token`).
+* **Regulatory view.** The operator and mission pages show `v_adapt` (StVFernLV Annex 1 section 2.6.3) next to `v_max`, the latency sum, and the section 2.6.5 alert when it exceeds 200 ms.
 If `8080` is taken (WSL's `wslrelay` often owns `127.0.0.1:8080`), pass `--http-port 8090`.
 
-On start it prints the LAN URLs. The first run generates a self-signed certificate in `station/certs/` with `openssl` (Git for Windows ships one) for every LAN IP; it regenerates if your IPs change.
+On start it prints the LAN URLs (with the session token). The first run generates a self-signed certificate in `station/certs/` with `openssl` (Git for Windows ships one) for every LAN IP; it regenerates if your IPs change.
 **Every device must accept the certificate once**: open the `https://` URL, "Advanced", "Proceed". Phone camera and iPad tilt sensors only work over HTTPS (or `localhost`).
 
 | Page | Device | URL |
@@ -30,7 +38,7 @@ QNX in QEMU reaches the station at `10.0.2.2`, which is the WSL host, so **run t
 node station/lan-proxy.js          # Windows LAN :9443  ->  WSL :8443, no admin needed
 ```
 
-Then use `https://<windows-lan-ip>:9443/...` on the phone and iPad. Allow Node on *Private* networks when Windows asks. Running in WSL, the station adds the Windows LAN addresses to its certificate automatically (or pass `--san ip1,ip2`).
+Then use `https://<windows-lan-ip>:9443/...?k=<token>` on the phone and iPad (the token is in the station output and in `station/.token`). Allow Node on *Private* networks when Windows asks. Running in WSL, the station adds the Windows LAN addresses to its certificate automatically (or pass `--san ip1,ip2`).
 
 ## Driving
 
@@ -51,5 +59,5 @@ Delay, jitter and loss are **really applied** by the station to camera frames go
 
 * The vehicle sends `COV` (learned connectivity grid, every 2 s). The station relays it as `{type:"cov"}` and caches the last one for late joiners. `mission.html` draws it as a translucent green-to-red heatmap on the map ("learned connectivity map (vehicle memory)").
 * `lat.used` (the delay the envelope actually used) is the dashed amber line in the mission latency chart, and "used" in the operator latency panel. When `lat.ant` is `trend` or `coverage` the chart shades the span and both pages show an **ANTICIPATING** badge (coverage: dead zone ahead, +ms; trend: latency rising).
-* `GET /api/events` returns the cached events (last 1000) as JSON; `GET /api/report` returns a printable trip report generated live from them (`tools/trip-report.js`). The mission page has a **Trip report** button. Station-cached events cannot prove the hash chain, so the live report says so; for a verified report run `node tools/trip-report.js events.log -o report.html` on the recorder log (it re-computes the SHA-256 chain and names the first bad line).
+* `GET /api/events?k=<token>` returns the cached events (last 1000) as JSON; `GET /api/report?k=<token>` returns a printable trip report generated live from them (`tools/trip-report.js`). The mission page has a **Trip report** button. Station-cached events cannot prove the hash chain, so the live report says so; for a verified report run `node tools/trip-report.js events.log --key recorder.key --head events.head -o report.html` on the recorder log (keyed HMAC chain, consecutive seq, authenticated head: detects truncation, an empty log and rehashing). Without `--key` it prints "unkeyed structural check only - authenticity NOT verified".
 * `tools/mock-vehicle.js` emits the v2 fields and `COV`, with a synthetic dead zone on the right-hand straight (learned on the first lap, anticipated on the second).

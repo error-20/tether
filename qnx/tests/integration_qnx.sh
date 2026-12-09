@@ -7,6 +7,9 @@
 # SPDX-License-Identifier: Apache-2.0
 cd "$(dirname "$0")/.."
 Q=./target/qnx-ssh.sh
+# The scripted station signs with the link key that build-image.sh copied into the image (<repo>/link.key).
+KEY="${LINK_KEY:-../link.key}"
+[ -s "$KEY" ] || { echo "FAIL: link key $KEY missing: run scripts/gen-link-key.sh and rebuild the image"; exit 1; }
 rc=0
 echo "== unit tests on QNX"
 $Q /data/tether/bin/test_core | tail -1 || rc=1
@@ -16,7 +19,7 @@ $Q '/data/tether/bin/tether-ctl -U 1102 actuate 3.0' | tee /tmp/tether-actuate.t
 grep -qE "uid 1102.*REFUSED" /tmp/tether-actuate.txt || { echo "FAIL: unauthorised actuation not refused"; rc=1; }
 $Q '/data/tether/bin/tether-ctl actuate 3.0'   # root is not a safety identity either
 
-python3 tests/fake_station.py --slm \
+python3 tests/fake_station.py --slm --link-key "$KEY" \
   --kill-cmd "$Q 'slay -9 tether-video'" \
   --kill-env-cmd "$Q 'slay -9 tether-envelope'" || rc=1
 

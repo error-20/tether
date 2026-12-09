@@ -33,6 +33,7 @@ body{overflow:hidden;touch-action:none;position:fixed;inset:0}
 #latbar{height:.5rem;background:#1a2233;border-radius:.3rem;position:relative;margin:.3rem 0 .15rem;overflow:hidden}
 #latfill{position:absolute;left:0;top:0;bottom:0;width:0;background:var(--green);border-radius:.3rem;transition:width .15s,background .15s}
 #latmark{position:absolute;right:0;top:-1px;bottom:-1px;width:2px;background:#ef4444}
+#latAlert{display:none;margin:.25rem 0;font-size:.74rem;font-weight:800;color:#fff;background:#b91c1c;border-radius:.4rem;padding:.2rem .5rem;text-align:center;letter-spacing:.03em;animation:flash .8s infinite}
 #ant{display:none;margin-top:.3rem;font-size:.74rem;font-weight:800;color:#1a1000;background:var(--amber);border-radius:.4rem;padding:.2rem .5rem;text-align:center;letter-spacing:.04em}
 #inj{margin-top:.35rem;display:none;font-size:.74rem;font-weight:700;color:#201400;background:var(--amber);border-radius:.4rem;padding:.2rem .5rem;text-align:center}
 #left{position:fixed;left:.7rem;top:38%;width:11.5rem}
@@ -88,6 +89,9 @@ body{overflow:hidden;touch-action:none;position:fixed;inset:0}
     <div class="lrow"><span>Glass-to-glass <small>(vehicle)</small></span><b id="lG2">--</b></div>
     <div class="lrow"><span>Command uplink</span><b id="lU">--</b></div>
     <div class="lrow"><span>Total measured</span><b id="lT">--</b></div>
+    <div class="lrow"><span>Car-measured loop <small>(floor)</small></span><b id="lLoop">--</b></div>
+    <div class="lrow"><span title="StVFernLV Annex 1 2.1.2 / 2.2.2">Latency sum</span><b id="lSum">--</b></div>
+    <div id="latAlert">LATENCY ALERT &gt; 200 ms (StVFernLV 2.6.5)</div>
     <div class="lrow"><span>Envelope delay <small>(used)</small></span><b id="lUsed">--</b></div>
     <div id="ant"></div>
     <div id="latbar"><div id="latfill"></div><div id="latmark"></div></div>
@@ -272,7 +276,8 @@ function loop() {
   cmd.throttle = T.clamp(thr, 0, 1); cmd.brake = T.clamp(brk, 0, 1); cmd.steer = T.clamp(st, -1, 1); cmd.src = src;
   if (gp && gp.arm && !padArmPrev) doArm(); padArmPrev = gp ? gp.arm : false;
   if (conn && conn.open) {
-    conn.send({ type: 'cmd', seq: ++seq, throttle: +cmd.throttle.toFixed(3), brake: +cmd.brake.toFixed(3), steer: +cmd.steer.toFixed(3), t: Math.round(conn.now()) });
+    // echo = tv of the newest TEL shown on this screen: the car times the whole loop with it (PROTOCOL 4.2)
+    conn.send({ type: 'cmd', seq: ++seq, throttle: +cmd.throttle.toFixed(3), brake: +cmd.brake.toFixed(3), steer: +cmd.steer.toFixed(3), t: Math.round(conn.now()), echo: tel && Number.isFinite(tel.tv) ? Math.round(tel.tv) : 0 });
     sentCount++;
   }
   if (now - sentT > 1000) { sentRate = sentCount * 1000 / (now - sentT); sentCount = 0; sentT = now; }
@@ -289,7 +294,7 @@ function toast(s) { const t = $('toast'); t.textContent = s; t.classList.add('on
 // ------------------------------------------------------------------ HUD
 const gauge = $('gauge'), gctx = gauge.getContext('2d'), miniC = $('miniC'), mctx = miniC.getContext('2d');
 const trail = [];
-function drawGauge(v, vmax, mode) {
+function drawGauge(v, vmax, mode, vadapt, alert) {
   const W = gauge.width, H = gauge.height, cx = W / 2, cy = H * 0.78, R = W * 0.41, th = R * 0.2, MAX = 80;
   gctx.clearRect(0, 0, W, H);
   const a0 = Math.PI, a1 = 2 * Math.PI, ang = k => a0 + (a1 - a0) * T.clamp(k / MAX, 0, 1);
@@ -314,6 +319,10 @@ function drawGauge(v, vmax, mode) {
   gctx.fillStyle = '#8b97ad'; gctx.font = '600 ' + (W * 0.04) + 'px system-ui'; gctx.fillText('km/h', cx, cy + W * 0.02);
   gctx.fillStyle = '#fbbf24'; gctx.font = '700 ' + (W * 0.042) + 'px system-ui';
   gctx.fillText('v_max ' + Math.round(vm) + ' km/h  (cap 80)', cx, cy + W * 0.075);
+  if (vadapt != null) {   // StVFernLV Annex 1 2.6.3 adapted speed, shown next to Tether's v_max
+    gctx.fillStyle = alert ? '#ff8a80' : '#8b97ad'; gctx.font = '600 ' + (W * 0.034) + 'px system-ui';
+    gctx.fillText('v_adapt (2.6.3) ' + Math.round(vadapt) + ' km/h' + (alert ? '  ALERT' : ''), cx, cy + W * 0.12);
+  }
 }
 function fbar(id, val, lim) {
   const el = $(id); el.querySelector('s').style.width = T.clamp((val || 0) / 100 * 100, 0, 100) + '%';
@@ -323,6 +332,7 @@ function hud() {
   const now = performance.now();
   const telOk = tel && now - conn.telAt < 1000;
   $('offline').style.display = conn.open ? 'none' : 'flex';
+  $('offline').innerHTML = conn.authFail ? 'ACCESS DENIED<br><small>open the URL printed by the station (it ends in ?k=&lt;token&gt;)</small>' : conn.idInUse ? 'ID IN USE<br><small>another operator already uses ?id=' + MY_ID + '</small>' : 'STATION LINK LOST<br>reconnecting...';
   $('sLink').textContent = conn.open ? 'OK ' + (conn.rtt != null ? conn.rtt.toFixed(0) + ' ms' : '') : 'LOST';
   const st = status;
   $('sVeh').innerHTML = st ? `<span class="dot ${st.link_up ? 'on' : 'off'}"></span>${st.link_up ? 'link' : 'NO LINK'} <span class="dot ${st.video_up ? 'on' : 'off'}"></span>${st.video_up ? 'video' : 'NO VIDEO'}` : '--';
@@ -337,6 +347,10 @@ function hud() {
   $('lU').textContent = L.up == null ? '--' : Math.round(L.up) + ' ms';
   $('lT').textContent = L.total == null ? '--' : Math.round(L.total) + ' ms';
   $('lUsed').textContent = L.used == null ? '--' : Math.round(L.used) + ' ms';
+  const loop = L.loop != null ? L.loop : tel.loop, floor = L.floor != null ? L.floor : tel.floor;   // contract: lat.loop / lat.floor
+  $('lLoop').textContent = loop == null ? '--' : Math.round(loop) + ' ms' + (floor ? ' FLOOR:' + floor : '');
+  $('lSum').textContent = tel.lat_sum == null ? '--' : Math.round(tel.lat_sum) + ' ms';
+  $('latAlert').style.display = tel.lat_alert ? 'block' : 'none';
   const an = $('ant'); an.style.display = L.ant ? 'block' : 'none';
   if (L.ant) an.textContent = L.ant === 'coverage' ? 'ANTICIPATING: dead zone ahead (+' + Math.max(0, Math.round((L.used || 0) - (L.total || 0))) + ' ms)' : 'ANTICIPATING: latency rising';
   const f = $('latfill'); f.style.width = T.clamp((Math.max(L.total || 0, L.used || 0)) / T.LAT_LIMIT * 100, 0, 100) + '%';
@@ -361,7 +375,7 @@ function hud() {
   const m = Math.min(tel.d_cam, tel.d_obs, tel.d_fence);
   fbar('fbCam', tel.d_cam, tel.d_cam === m); fbar('fbObs', tel.d_obs, tel.d_obs === m); fbar('fbFence', Math.min(tel.d_fence, 100), tel.d_fence === m);
   $('hazard').classList.toggle('on', !!tel.hazard);
-  drawGauge(T.kmh(tel.v), T.kmh(tel.v_max), tel.mode);
+  drawGauge(T.kmh(tel.v), T.kmh(tel.v_max), tel.mode, tel.v_adapt == null ? null : T.kmh(tel.v_adapt), !!tel.lat_alert);
   // pedals + steer
   for (const [id, v] of [['brake', cmd.brake], ['throttle', cmd.throttle]]) { const el = $(id); el.querySelector('.fill').style.height = (v * 100) + '%'; el.querySelector('.val').textContent = Math.round(v * 100) + '%'; }
   $('knob').style.left = (50 + cmd.steer * 48) + '%';

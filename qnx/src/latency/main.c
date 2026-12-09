@@ -20,7 +20,7 @@
 #include <string.h>
 #include <unistd.h>
 
-static tether_latwin_t g_win[2];   /* 0 = g2g, 1 = uplink */
+static tether_latwin_t g_win[4];   /* 0 g2g, 1 uplink, 2 car-measured loop, 3 rtt */
 static tether_profile_t g_prof;
 
 static void compute(tether_latency_t *o)
@@ -34,8 +34,22 @@ static void compute(tether_latency_t *o)
     o->up_ms = mean; o->up_p95 = p95;
     o->g2g_age_ms = g_win[0].last_ns ? (now - g_win[0].last_ns) / 1e6 : 1e9;
     o->up_age_ms  = g_win[1].last_ns ? (now - g_win[1].last_ns) / 1e6 : 1e9;
-    o->total_ms = o->g2g_p95 + o->up_p95;
+    o->sum_ms = o->g2g_p95 + o->up_p95;
     o->trend_ms_s = tether_latwin_trend(&g_win[0], now, 1000.0) + tether_latwin_trend(&g_win[1], now, 1000.0);
+    /* Car-side floor (audit claim 3): the client-reported sum may not go below
+     * the operator loop and the station round trip the car measures itself. */
+    double lmean, lp95, llast;
+    int ln = tether_latwin_stats(&g_win[2], now, 2000.0, &lmean, &lp95, &llast);
+    o->loop_ms = ln ? lp95 : 0.0;
+    o->loop_age_ms = g_win[2].last_ns ? (now - g_win[2].last_ns) / 1e6 : 1e9;
+    double rmean, rp95, rlast;
+    int rn = tether_latwin_stats(&g_win[3], now, 2000.0, &rmean, &rp95, &rlast);
+    o->rtt_ms = rn ? rlast : 0.0;
+    o->rtt_age_ms = g_win[3].last_ns ? (now - g_win[3].last_ns) / 1e6 : 1e9;
+    o->total_ms = o->sum_ms;
+    o->floor = 0;
+    if (o->loop_ms > o->total_ms) { o->total_ms = o->loop_ms; o->floor = 1; }
+    if (o->rtt_ms > o->total_ms)  { o->total_ms = o->rtt_ms;  o->floor = 2; }
     o->valid = (o->g2g_n > 0 && o->up_n > 0 &&
                 o->g2g_age_ms < g_prof.lat_stale_ms && o->up_age_ms < g_prof.lat_stale_ms);
 }
@@ -49,9 +63,10 @@ static void ingest_text(const char *buf, size_t n)
     for (char *tok = strtok_r(line, "\n", &save); tok; tok = strtok_r(NULL, "\n", &save)) {
         char key[8]; double ms;
         if (sscanf(tok, "%7s %lf", key, &ms) != 2) continue;
-        if (ms < 0 || ms > 60000) continue;
-        if (!strcmp(key, "g2g")) tether_latwin_add(&g_win[0], ms, tether_now_ns());
+        if (!strcmp(key, "g2g")) tether_latwin_add(&g_win[0], ms, tether_now_ns());   /* rejects non-finite */
         else if (!strcmp(key, "up")) tether_latwin_add(&g_win[1], ms, tether_now_ns());
+        else if (!strcmp(key, "loop")) tether_latwin_add(&g_win[2], ms, tether_now_ns());
+        else if (!strcmp(key, "rtt")) tether_latwin_add(&g_win[3], ms, tether_now_ns());
         else if (!strcmp(key, "reset")) memset(g_win, 0, sizeof(g_win));
     }
 }
@@ -64,10 +79,12 @@ static int summary(char *buf, size_t len)
         "valid=%d total_p95_ms=%.1f\n"
         "g2g_mean_ms=%.1f g2g_p95_ms=%.1f g2g_age_ms=%.0f g2g_n=%u\n"
         "up_mean_ms=%.1f up_p95_ms=%.1f up_age_ms=%.0f up_n=%u\n"
+        "loop_p95_ms=%.1f rtt_ms=%.1f floor=%s\n"
         "samples_total=%llu\n",
         o.valid, o.total_ms, o.g2g_ms, o.g2g_p95, o.g2g_age_ms, o.g2g_n,
         o.up_ms, o.up_p95, o.up_age_ms, o.up_n,
-        (unsigned long long)(g_win[0].total_samples + g_win[1].total_samples));
+        o.loop_ms, o.rtt_ms, o.floor == 1 ? "loop" : o.floor == 2 ? "rtt" : "none",
+        (unsigned long long)(g_win[0].total_samples + g_win[1].total_samples + g_win[2].total_samples));
 }
 
 #ifdef __QNXNTO__
@@ -149,7 +166,11 @@ int main(int argc, char **argv)
     g_iofuncs.write = io_write;
     g_iofuncs.read = io_read;
     g_iofuncs.devctl = io_devctl;
-    iofunc_attr_init(&g_attr, S_IFCHR | 0666, NULL, NULL);
+    /* Writers: tether-link and tether-video (gid 1102). Readers: the envelope
+     * (devctl). Nobody else may write samples (audit: it was 0666). */
+    iofunc_attr_init(&g_attr, S_IFCHR | 0664, NULL, NULL);
+    g_attr.uid = TETHER_UID_SVC;
+    g_attr.gid = TETHER_UID_NET;
 
     resmgr_attr_t rattr;
     memset(&rattr, 0, sizeof(rattr));
@@ -188,7 +209,8 @@ int main(void)
         if (n < 0) return 1;
         if (info.is_pulse) continue;
         if (m.hdr.type == TMSG_LAT_REPORT) {
-            tether_latwin_add(&g_win[m.rep.path ? 1 : 0], m.rep.ms, tether_now_ns());
+            if (n >= (int)sizeof(m.rep) && m.rep.path < 4)
+                tether_latwin_add(&g_win[m.rep.path], m.rep.ms, tether_now_ns());   /* rejects non-finite */
             int ok = 0; tipc_reply(s, info.rcvid, &ok, sizeof(ok));
         } else if (m.hdr.type == TMSG_LAT_GET) {
             tether_latency_t o; compute(&o);
