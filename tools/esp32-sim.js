@@ -356,12 +356,14 @@ async function selftest(cfg) {
   {
     const oldNonce = nonce, big = lastSent + 100000, oldPkt = vpkt(oldNonce, `V ${big} 10 0 0 OPERATOR`);
     st = { v: 8, steer: 0.1, hz: 0, src: 'OPERATOR' };
+    run = false;                    // hold the live stream: this check is about the old-nonce packet alone
     car.boot();
     const rj0 = car.authRej;
     check('reboot: new nonce, back in failsafe', car.nonce !== oldNonce && car.failsafe && car.lastSeq === 0);
     cli.send(oldPkt, sim.port, '127.0.0.1');
     await sleep(15);
     check('old-nonce packets rejected after reboot', car.authRej > rj0 && car.failsafe && car.cmdV === 0, `authRej +${car.authRej - rj0}`);
+    run = true;
     await sleep(300);               // the S packets teach the sender the new nonce
     check('sender learns the new nonce from S and recovers', nonce === car.nonce && !car.failsafe && car.cmdV > 7, `nonce ${nonce}`);
     const c0 = car.cmdV, r1 = car.authRej; cli.send(oldPkt, sim.port, '127.0.0.1'); await sleep(30);
