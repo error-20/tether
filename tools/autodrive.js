@@ -14,7 +14,7 @@
  * Options
  *   --url ws://localhost:8090/ws    station (ws:// to the HTTP port; wss:// accepted, self-signed OK)
  *   --token <hex>                   station session token (default: read station/.token)
- *   --id autopilot                  operator id (the camera is <id>-cam, the console <id>-dir)
+ *   --id autopilot                  operator id (the camera is <id>-cam, the console <id>-dir; ids are [A-Za-z0-9_-]{1,15}, 6.1)
  *   --speed 50                      cruise speed, km/h (the vehicle envelope clamps it anyway)
  *   --seconds N | --minutes N       duration (drive: default until Ctrl-C; soak: default 3 min)
  *   --no-camera                     do not stream synthetic frames (use when a real phone is the camera)
@@ -415,7 +415,7 @@ function onFrame(buf) { // operator side: report glass-to-glass for each receive
   if (hl < 2 || hl > 4096 || 4 + hl > buf.length) return;
   let h; try { h = JSON.parse(buf.toString('utf8', 4, 4 + hl)); } catch (_) { return; }
   const g = Math.max(0, Math.round(op.now() - h.t_cap));
-  op.ws.send({ type: 'g2g', frame: h.frame | 0, g2g: g, cam: h.cam, tv: h.tv | 0 });
+  op.ws.send({ type: 'g2g', frame: h.frame | 0, g2g: g, cam: h.cam, tv: Math.round(h.tv) || 0 });
 }
 
 // ---------------------------------------------------------------- live line
@@ -612,15 +612,16 @@ process.on('SIGTERM', () => finish(results.some(r => !r.ok && !r.soft) ? 1 : 0))
 
 (async () => {
   try {
+    if (!/^[A-Za-z0-9_-]{1,15}$/.test(O.id)) throw new Error('--id must match [A-Za-z0-9_-]{1,15} (the station refuses other ids)');
     op = new Conn('operator', O.id);
     op.onMsg = onStationMsg;
     await op.connect();
     W.replayUntil = Date.now() + 300;
     op.ws.on('binary', onFrame);
-    mission = new Conn('mission', O.id.slice(0, 18) + '-dir');
+    mission = new Conn('mission', O.id.slice(0, 11) + '-dir');
     mission.onMsg = () => { };
     await mission.connect();
-    if (O.camera) { cam = new Conn('camera', O.id.slice(0, 18) + '-cam'); cam.onMsg = () => { }; await cam.connect(); }
+    if (O.camera) { cam = new Conn('camera', O.id.slice(0, 11) + '-cam'); cam.onMsg = () => { }; await cam.connect(); }
   } catch (e) { console.error('cannot connect to ' + O.url + ': ' + (e.message || e.code || (e.errors && e.errors[0] && e.errors[0].code) || e)); process.exit(2); }
   log(`connected to ${O.url} as operator '${O.id}'${O.camera ? ' + synthetic camera' : ''} (clock rtt ${op.rtt.toFixed(1)} ms, offset ${op.offset.toFixed(0)} ms)`);
   setInterval(tick, 20);

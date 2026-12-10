@@ -1,16 +1,15 @@
 #!/bin/sh
 # Create the Tether PKI (docs/PROTOCOL.md 5.1) in <repo>/pki (or the directory given as $1):
-#   ca.crt ca.key            "Tether Operations CA", EC P-256, 10 years
-#   station.crt station.key  CN and SAN DNS:tether-station, serverAuth
-#   vehicle.crt vehicle.key  CN tether-vehicle, clientAuth
+#   ca.crt ca.key            "Tether Operations CA", EC P-256, 5 years (1825 days)
+#   station.crt station.key  CN and SAN DNS:tether-station, serverAuth, 825 days
+#   vehicle.crt vehicle.key  CN tether-vehicle, clientAuth, 825 days (renew with a new run after deleting the leaf files)
 #   esp32.key                32 random bytes as 64 hex characters (ESP32 <-> vehicle HMAC, section 5.2)
 # Never overwrites an existing file. Keys are mode 600. pki/ is gitignored.
 #   scripts/gen-pki.sh [dir]
 # SPDX-License-Identifier: Apache-2.0
 set -eu
 DIR="${1:-$(cd "$(dirname "$0")/.." && pwd)/pki}"
-mkdir -p "$DIR"
-chmod 700 "$DIR" 2>/dev/null || true
+if [ ! -d "$DIR" ]; then mkdir -p "$DIR"; chmod 700 "$DIR"; fi   # only a directory this script created is chmod-ed (never an existing one such as /etc or $HOME)
 umask 077
 CN_CA="Tether Operations CA"
 TMP="$(mktemp -d)"
@@ -36,7 +35,7 @@ basicConstraints=critical,CA:TRUE,pathlen:0
 keyUsage=critical,keyCertSign,cRLSign
 subjectKeyIdentifier=hash
 CNF
-  openssl req -x509 -new -key "$DIR/ca.key" -sha256 -days 3650 -config "$TMP/ca.cnf" -out "$DIR/ca.crt"
+  openssl req -x509 -new -key "$DIR/ca.key" -sha256 -days 1825 -config "$TMP/ca.cnf" -out "$DIR/ca.crt"
   echo "created: $DIR/ca.crt $DIR/ca.key"
 fi
 
@@ -59,7 +58,7 @@ mk_leaf() { # name cn eku san
   } > "$TMP/$name.cnf"
   openssl req -new -key "$DIR/$name.key" -config "$TMP/$name.cnf" -out "$TMP/$name.csr"
   openssl x509 -req -in "$TMP/$name.csr" -CA "$DIR/ca.crt" -CAkey "$DIR/ca.key" -CAcreateserial -CAserial "$TMP/ca.srl" \
-    -days 3650 -sha256 -extfile "$TMP/$name.cnf" -extensions v3 -out "$DIR/$name.crt" 2>/dev/null
+    -days 825 -sha256 -extfile "$TMP/$name.cnf" -extensions v3 -out "$DIR/$name.crt" 2>/dev/null
   echo "created: $DIR/$name.crt $DIR/$name.key"
 }
 mk_leaf station tether-station serverAuth "DNS:tether-station"

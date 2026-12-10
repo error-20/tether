@@ -3,7 +3,7 @@
 #   1. host unit + integration tests
 #   2. SECPOL=secure image: policy compiled and enforced, root refused at the
 #      kernel, unit tests on target, end-to-end suite, hash chain
-#   3. station + network-impairment matrix (7 profiles x RUNS) -> docs/RESULTS.md
+#   3. station + network-impairment matrix (6 profiles x RUNS) -> docs/RESULTS.md
 #   RUNS=5 SECONDS_PER_RUN=35 ./tests/full_campaign.sh
 # SPDX-License-Identifier: Apache-2.0
 cd "$(dirname "$0")/.."

@@ -75,7 +75,7 @@ int main(int argc, char **argv)
                  * the camera frame and echoed by the operator page */
                 unsigned long long nowv = tether_now_ns() / 1000000ull;
                 if (got == 4 && tv_cap > 0 && tv_cap <= nowv && nowv - tv_cap <= 10000ull && lat >= 0)
-                    lat_report(lat, 2, (double)(nowv - tv_cap));
+                    lat_report(lat, 4, (double)(nowv - tv_cap));
                 frames++;
             }
         }

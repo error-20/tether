@@ -177,6 +177,8 @@ static void tick(void)
         else if (S.cmd_age_ms > P.cmd_stale_ms)            fault = MRM_LINK_LOSS;
         else if (S.lat.g2g_age_ms > P.lat_stale_ms)        fault = MRM_VIDEO_LOSS;
         else if (S.lat.up_age_ms > P.lat_stale_ms)         fault = MRM_LATENCY_STALE;
+        else if (S.lat.vloop_age_ms > P.lat_stale_ms)      fault = MRM_VIDEO_LOSS;     /* no real frames */
+        else if (!S.lat.valid)                             fault = MRM_LATENCY_STALE;  /* car-measured loop/rtt missing */
         else if (lat_high_since && now - lat_high_since >= 100000000ull) fault = MRM_LATENCY_HIGH;
         else if (!S.env.in_fence)                          fault = MRM_GEOFENCE;
     }

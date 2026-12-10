@@ -66,7 +66,7 @@ cat > "$VM/local/snippets/data_files.custom" <<EOF
 [uid=1103 gid=1103 perms=600] tether/keys/esp32.key=$STAGE/esp32.key
 [uid=0 gid=1102 perms=644] tether/keys/ca.crt=$STAGE/ca.crt
 [uid=0 gid=1102 perms=644] tether/keys/vehicle.crt=$STAGE/vehicle.crt
-[uid=0 gid=1102 perms=640] tether/keys/vehicle.key=$STAGE/vehicle.key
+[uid=0 gid=0 perms=600] tether/keys/vehicle.key=$STAGE/vehicle.key
 [uid=0 gid=0 perms=755] tether/bin/tether-vehicle=$STAGE/tether-vehicle
 [uid=0 gid=0 perms=755] tether/bin/tether-envelope=$STAGE/tether-envelope
 [uid=0 gid=0 perms=755] tether/bin/tether-mrm=$STAGE/tether-mrm

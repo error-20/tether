@@ -240,3 +240,44 @@ Section 5 supersedes the HMAC framing of 4.1 for the link and video channels.
 ### 5.4 Event queue
 
 `evq` counts every event it has to drop when full. As soon as space frees up, it records `EVENTS_DROPPED <n>`, so a gap in the evidence is itself recorded, never silent.
+
+## 6. Protocol v6: round-2 audit fixes
+
+### 6.1 One id grammar
+
+Station ids are `[A-Za-z0-9_-]{1,15}` everywhere. The station refuses other ids in `hello` (it does not clip them). The vehicle rejects them (it does not truncate them).
+
+### 6.2 Car-measured latency is mandatory
+
+- **Validity:** latency is valid only if **all** of these are fresh (younger than `lat_stale_ms` = 500 ms):
+  - g2g and uplink samples;
+  - the **command loop** (CMD echo, path `loop`);
+  - the **video loop** (G2G `tv_cap`, path `vloop`);
+  - the **round trip** (PONG, path `rtt`).
+- **Consequence:** a client that omits the echoes has no valid latency, so it cannot arm, and while armed it triggers the latency-stale MRM.
+- **Total:** `total = max(g2g_p95 + up_p95, loop_p95, vloop_p95, rtt)`.
+- **Controller only:** only the controlling station's commands (or any station's while nobody is in control) feed the uplink and loop windows.
+
+### 6.3 ESP32 (supersedes parts of 5.2)
+
+- **seq:** 64-bit decimal, the vehicle's wall-clock time in 20 ms units, so it never wraps in practice.
+- **Freshness:** the ESP32 expects `seq` to advance with its own clock (50 per second). It accepts a packet only if `seq > last_seq` **and** `seq >= last_seq + (now_ms - last_ms)/20 - 15`. That rejects anything more than about 300 ms behind real time, including packets delayed past a failsafe.
+- **Signed status:** `S <seq_echo> <rssi> <mv> <nonce> |E <mac>` with `mac` = the first 16 bytes, hex, of `HMAC-SHA256(key, "S\n" + "S <seq_echo> <rssi> <mv> <nonce>")`. The vehicle accepts a nonce only from an authenticated `S`.
+- **Reply address:** the ESP32 sets it only from packets whose MAC verifies with its current nonce or the bootstrap nonce `00000000`.
+- **Nonce:** drawn after Wi-Fi is up, mixing `esp_random()` and `micros()`.
+
+### 6.4 Transport robustness
+
+- **Vehicle TLS:**
+  - the handshake has a hard deadline of 3 s overall, not per byte;
+  - TCP keepalive (idle 5 s, interval 2 s, 3 probes);
+  - the link drops and reconnects if nothing is received for 3 s (PONGs arrive every 100 ms);
+  - a partial write drops the connection, so frames are never garbled;
+  - buffered complete lines are consumed before more data is read;
+  - a line longer than 8 KiB drops the connection.
+- **Station:**
+  - TLS `handshakeTimeout` 5 s, `maxConnections` 16 per server, at most 4 pending per IP;
+  - WebSocket frames before `hello` are capped at 4 KiB;
+  - unauthenticated sockets are closed after 5 s;
+  - `cmd` from one client is capped at 100 Hz;
+  - the plain-HTTP server binds to 127.0.0.1 only (LAN clients use HTTPS).

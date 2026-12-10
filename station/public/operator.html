@@ -129,7 +129,7 @@ body{overflow:hidden;touch-action:none;position:fixed;inset:0}
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
-const MY_ID = (T.q.get('id') || 'ipad1').replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 24) || 'ipad1';
+const MY_ID = (T.q.get('id') || 'ipad1').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 15) || 'ipad1';
 let conn, status = null, tel = null, map = null;
 
 // ------------------------------------------------------------------ video path
@@ -286,7 +286,7 @@ setInterval(loop, 20);
 
 function doArm() { if (conn && conn.send({ type: 'arm' })) toast('ARM requested'); else toast('Not connected'); }
 $('arm').onclick = doArm; $('bArm2').onclick = doArm;
-$('bHand').onclick = () => { const to = prompt('Hand control to station id:', 'phone1'); if (to) { conn.send({ type: 'handover', to: to.trim() }); toast('Handover requested -> ' + to); } };
+$('bHand').onclick = () => { const to = prompt('Hand control to station id:', 'phone1'); if (to && !/^[A-Za-z0-9_-]{1,15}$/.test(to.trim())) toast('Invalid id (A-Z a-z 0-9 _ -, max 15)'); else if (to) { conn.send({ type: 'handover', to: to.trim() }); toast('Handover requested -> ' + to); } };
 $('bFs').onclick = () => { const e = document.documentElement; (e.requestFullscreen || e.webkitRequestFullscreen || (() => toast('Fullscreen unsupported: Share > Add to Home Screen')) ).call(e); };
 let toastT = 0;
 function toast(s) { const t = $('toast'); t.textContent = s; t.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), 2200); }

@@ -555,7 +555,7 @@ function onFrame(buf) {
   const hl = buf.readUInt32BE(0);
   if (hl < 2 || hl > 4096 || 4 + hl > buf.length) return;
   let h; try { h = JSON.parse(buf.toString('utf8', 4, 4 + hl)); } catch (_) { return; }
-  op.ws.send({ type: 'g2g', frame: h.frame | 0, g2g: Math.max(0, Math.round(op.now() - h.t_cap)), cam: h.cam, tv: h.tv | 0 });
+  op.ws.send({ type: 'g2g', frame: h.frame | 0, g2g: Math.max(0, Math.round(op.now() - h.t_cap)), cam: h.cam, tv: Math.round(h.tv) || 0 });
 }
 
 // ---------------------------------------------------------------- 50 Hz operator tick + supervisor

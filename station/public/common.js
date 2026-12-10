@@ -42,7 +42,7 @@
    */
   T.connect = function (opts) {
     // ids are unique per role (the station refuses a second connected id): viewers get a random suffix
-    const myId = opts.role === 'mission' ? (opts.id + '-' + Math.random().toString(16).slice(2, 6)).slice(0, 24) : opts.id;
+    const myId = opts.role === 'mission' ? (opts.id.slice(0, 10) + '-' + Math.random().toString(16).slice(2, 6)) : opts.id;
     const conn = {
       role: opts.role, id: myId, authFail: false, idInUse: false, ws: null, open: false, tel: null, map: null, status: null, evts: [],
       offset: Date.now() - performance.now(), rtt: null, synced: false, samples: [], telAt: 0, mapListeners: [],

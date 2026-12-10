@@ -25,7 +25,7 @@ jobs:
           for f in station/*.js station/public/*.js tools/*.js; do
             echo "node --check $f"; node --check "$f"
           done
-      - name: ESP32 simulator selftest (HMAC, nonce, replay, failsafe)
+      - name: ESP32 simulator selftest (HMAC, nonce, replay, freshness window vs delayed replay, signed S, reply address, failsafe)
         run: node tools/esp32-sim.js --selftest
       - name: Shell script syntax
         run: |
@@ -53,6 +53,10 @@ jobs:
           # access control: a WebSocket without the token, and a page without ?k=, are refused
           code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8092/api/events); [ "$code" = 401 ] || { echo "api/events without token returned $code"; rc=1; }
           code=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:8092/api/events?k=$(cat station/.token)"); [ "$code" = 200 ] || { echo "api/events with token returned $code"; rc=1; }
+          # 6.4: plain HTTP is bound to loopback only (LAN clients use HTTPS)
+          ss -ltn | grep ':8092 ' | grep -q '127.0.0.1:8092' || { echo "plain HTTP is not loopback-only"; ss -ltn | grep ':8092 '; rc=1; }
+          # 6.1 / 6.4: id grammar, pre-hello 4 KiB cap (7 MB frame), cmd rate cap, 5 s auth timeout, TLS pending cap / handshake timeout
+          node tools/station-hardening-check.js --http-port 8092 --link-port 47300 --pid "$(cat station.pid)" || rc=1
           # TLS: no client cert, rogue-CA cert, wrong CN and TLS 1.2 are refused; the vehicle cert is served
           node tools/station-tls-check.js --pki "$RUNNER_TEMP/pki" --rogue-pki "$RUNNER_TEMP/rogue-pki" --link 47300 || rc=1
           # trip-report: keyed chain, truncation and rehash must be detected

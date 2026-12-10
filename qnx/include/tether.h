@@ -167,9 +167,10 @@ typedef struct {
     uint8_t  valid;               /* both paths have fresh samples */
     double   trend_ms_s;          /* slope of the total over the last second */
     double   sum_ms;              /* client-reported g2g_p95 + up_p95 */
-    double   loop_ms, loop_age_ms;/* car-measured operator loop (echo), p95 */
+    double   loop_ms, loop_age_ms;/* car-measured command loop (CMD echo), p95 */
+    double   vloop_ms, vloop_age_ms;/* car-measured video loop (G2G tv_cap), p95 */
     double   rtt_ms, rtt_age_ms;  /* car-measured station round trip */
-    uint8_t  floor;               /* 0 none, 1 total floored at loop, 2 at rtt */
+    uint8_t  floor;               /* 0 none, 1 loop, 2 rtt, 3 vloop */
 } tether_latency_t;
 
 /* ------------------------------------------------------------------ */
@@ -356,7 +357,7 @@ typedef struct {
                                only envelope + MRM ever connect to the vehicle channel) */
 } tether_mrm_status_t;
 
-typedef struct { tmsg_hdr_t hdr; uint8_t path; float ms; } tmsg_lat_report_t; /* path 0 g2g, 1 up, 2 loop, 3 rtt */
+typedef struct { tmsg_hdr_t hdr; uint8_t path; float ms; } tmsg_lat_report_t; /* path 0 g2g, 1 up, 2 loop, 3 rtt, 4 vloop */
 
 /* Envelope -> MRM heartbeat pulse value encoding */
 #define TETHER_HB_VALUE(mode, reason, armed) (((mode) & 0xff) | (((reason) & 0xff) << 8) | (((armed) & 1) << 16))

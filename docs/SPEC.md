@@ -73,7 +73,7 @@ On QNX 8.0 (QEMU), as separate processes:
 - Keep the vehicle simulation simple (2D kinematics + braking); depth goes into the safety logic and QNX architecture.
 
 ## Sources
-- Germany StVFernLV in force (Bird & Bird): https://cms.twobirds.com/en/insights/2026/germany/teleoperiertes-fahren-straenverkehr-fernlenk-verordnung-(stvfernlv)-seit-dezember-2025-in-kraft
+- Germany StVFernLV in force (Bird & Bird): https://www.twobirds.com/en/insights/2026/germany/teleoperiertes-fahren-straenverkehr-fernlenk-verordnung-(stvfernlv)-seit-dezember-2025-in-kraft
 - Legal frameworks for autonomous driving and teledriving (Taylor Wessing, Feb 2026): https://www.taylorwessing.com/en/insights-and-events/insights/2026/02/legal-frameworks-for-autonomous-driving-and-teledriving
 - UNECE adopts the first global ADS regulation: https://electrive.com/2026/07/13/unece-adopts-regulatory-framework-for-fully-autonomous-vehicles
 - Vay on the German regulation: https://vay.io/vay-welcomes-germanys-remote-driving-regulation-a-breakthrough-in-remote-driving-commercialization-at-scale-2

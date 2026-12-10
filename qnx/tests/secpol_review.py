@@ -61,6 +61,14 @@ for line in policy.splitlines():
     m2 = re.match(r"\s*allow\s+(\S+)\s+tether_vehicle_t\s*:\s*channel\s+connect", line)
     if m2:
         grants.add(m2.group(1))
+# Any other appearance of tether_vehicle_t outside the forms we understand is a
+# failure too (a grant in a syntax this parser does not model must not pass).
+UNDERSTOOD = (r"^\s*type\s+tether_vehicle_t\s*;", r"^\s*allow_attach\s+tether_vehicle_t\b",
+              r"^\s*allow\s+tether_vehicle_t\s+self:ability", r"settypeid:", r"channel_connect:",
+              r"^\s*/dev/name/local/tether/vehicle", r"^\s*#")
+for line in policy.splitlines():
+    if "tether_vehicle_t" in line and not any(re.search(u, line) for u in UNDERSTOOD):
+        sys.exit(f"UNREVIEWED vehicle-channel rule: {line.strip()!r}")
 if not grants <= ALLOWED or not ALLOWED <= grants:
     sys.exit(f"SAFETY PROPERTY VIOLATED: vehicle channel granted to {sorted(grants)}; expected exactly {sorted(ALLOWED)}")
 

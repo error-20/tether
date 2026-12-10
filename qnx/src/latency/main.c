@@ -20,7 +20,7 @@
 #include <string.h>
 #include <unistd.h>
 
-static tether_latwin_t g_win[4];   /* 0 g2g, 1 uplink, 2 car-measured loop, 3 rtt */
+static tether_latwin_t g_win[5];   /* 0 g2g, 1 uplink, 2 command loop, 3 rtt, 4 video loop (car-measured) */
 static tether_profile_t g_prof;
 
 static void compute(tether_latency_t *o)
@@ -46,12 +46,23 @@ static void compute(tether_latency_t *o)
     int rn = tether_latwin_stats(&g_win[3], now, 2000.0, &rmean, &rp95, &rlast);
     o->rtt_ms = rn ? rlast : 0.0;
     o->rtt_age_ms = g_win[3].last_ns ? (now - g_win[3].last_ns) / 1e6 : 1e9;
+    double vmean, vp95, vlast;
+    int vn = tether_latwin_stats(&g_win[4], now, 2000.0, &vmean, &vp95, &vlast);
+    o->vloop_ms = vn ? vp95 : 0.0;
+    o->vloop_age_ms = g_win[4].last_ns ? (now - g_win[4].last_ns) / 1e6 : 1e9;
     o->total_ms = o->sum_ms;
     o->floor = 0;
-    if (o->loop_ms > o->total_ms) { o->total_ms = o->loop_ms; o->floor = 1; }
-    if (o->rtt_ms > o->total_ms)  { o->total_ms = o->rtt_ms;  o->floor = 2; }
+    if (o->loop_ms > o->total_ms)  { o->total_ms = o->loop_ms;  o->floor = 1; }
+    if (o->vloop_ms > o->total_ms) { o->total_ms = o->vloop_ms; o->floor = 3; }
+    if (o->rtt_ms > o->total_ms)   { o->total_ms = o->rtt_ms;   o->floor = 2; }
+    /* Round-2 audit H2: the car-measured paths are MANDATORY. A client that
+     * omits its echoes (or a video channel without real frames) leaves the
+     * latency invalid: it cannot arm, and an armed car performs an MRM. */
+    bool car_fresh = o->loop_age_ms < g_prof.lat_stale_ms &&
+                     o->vloop_age_ms < g_prof.lat_stale_ms && o->rtt_age_ms < g_prof.lat_stale_ms;
     o->valid = (o->g2g_n > 0 && o->up_n > 0 &&
                 o->g2g_age_ms < g_prof.lat_stale_ms && o->up_age_ms < g_prof.lat_stale_ms);
+    o->valid = o->valid && car_fresh;
 }
 
 static void ingest_text(const char *buf, size_t n)
@@ -67,6 +78,7 @@ static void ingest_text(const char *buf, size_t n)
         else if (!strcmp(key, "up")) tether_latwin_add(&g_win[1], ms, tether_now_ns());
         else if (!strcmp(key, "loop")) tether_latwin_add(&g_win[2], ms, tether_now_ns());
         else if (!strcmp(key, "rtt")) tether_latwin_add(&g_win[3], ms, tether_now_ns());
+        else if (!strcmp(key, "vloop")) tether_latwin_add(&g_win[4], ms, tether_now_ns());
         else if (!strcmp(key, "reset")) memset(g_win, 0, sizeof(g_win));
     }
 }
@@ -79,11 +91,11 @@ static int summary(char *buf, size_t len)
         "valid=%d total_p95_ms=%.1f\n"
         "g2g_mean_ms=%.1f g2g_p95_ms=%.1f g2g_age_ms=%.0f g2g_n=%u\n"
         "up_mean_ms=%.1f up_p95_ms=%.1f up_age_ms=%.0f up_n=%u\n"
-        "loop_p95_ms=%.1f rtt_ms=%.1f floor=%s\n"
+        "loop_p95_ms=%.1f vloop_p95_ms=%.1f rtt_ms=%.1f floor=%s\n"
         "samples_total=%llu\n",
         o.valid, o.total_ms, o.g2g_ms, o.g2g_p95, o.g2g_age_ms, o.g2g_n,
         o.up_ms, o.up_p95, o.up_age_ms, o.up_n,
-        o.loop_ms, o.rtt_ms, o.floor == 1 ? "loop" : o.floor == 2 ? "rtt" : "none",
+        o.loop_ms, o.vloop_ms, o.rtt_ms, o.floor == 1 ? "loop" : o.floor == 2 ? "rtt" : o.floor == 3 ? "vloop" : "none",
         (unsigned long long)(g_win[0].total_samples + g_win[1].total_samples + g_win[2].total_samples));
 }
 
@@ -209,7 +221,7 @@ int main(void)
         if (n < 0) return 1;
         if (info.is_pulse) continue;
         if (m.hdr.type == TMSG_LAT_REPORT) {
-            if (n >= (int)sizeof(m.rep) && m.rep.path < 4)
+            if (n >= (int)sizeof(m.rep) && m.rep.path < 5)
                 tether_latwin_add(&g_win[m.rep.path], m.rep.ms, tether_now_ns());   /* rejects non-finite */
             int ok = 0; tipc_reply(s, info.rcvid, &ok, sizeof(ok));
         } else if (m.hdr.type == TMSG_LAT_GET) {

@@ -90,7 +90,9 @@ hs_ok = 0            # completed TLS handshakes
 hs_fail = []         # reasons for refused handshakes
 rx_bytes = 0
 tel = {}; events = []; seen_seq = {}; t0 = time.time()
-state = dict(throttle=0.0, brake=0.0, steer=0.0, g2g=120.0, send_cmd=True, send_video=True, op_delay=20.0)
+# echo / tvcap: protocol 6.2 makes the CMD echo (7th field) and the G2G tv_cap (5th field) mandatory for valid latency;
+# the adversarial scenario switches them off to play a client that omits them.
+state = dict(throttle=0.0, brake=0.0, steer=0.0, g2g=120.0, send_cmd=True, send_video=True, op_delay=20.0, echo=True, tvcap=True)
 seq = 0; frame = 0; failures = 0; bad_json = 0
 
 def log(*a): print(f"[{time.time()-t0:6.2f}] ", *a, flush=True)
@@ -176,18 +178,19 @@ def pump(duration, hook=None):
         now = time.time()
         if link_conn and state["send_cmd"] and now >= next_cmd:
             next_cmd = now + 0.02; seq += 1
+            ec = f" {echo_tv()}" if state["echo"] else ""      # 6.2: the 7th field is mandatory for the car-measured loop
             if state.get("primary", True):
-                lsend(f"CMD {seq} {state['throttle']:.3f} {state['brake']:.3f} {state['steer']:.3f} {state['op_delay']:.1f} test1 {echo_tv()}")
+                lsend(f"CMD {seq} {state['throttle']:.3f} {state['brake']:.3f} {state['steer']:.3f} {state['op_delay']:.1f} test1{ec}")
             st2 = state.get("second")
             if st2:
-                lsend(f"CMD {seq} {st2['throttle']:.3f} {st2['brake']:.3f} 0.000 {state['op_delay']:.1f} test2 {echo_tv()}")
+                lsend(f"CMD {seq} {st2['throttle']:.3f} {st2['brake']:.3f} 0.000 {state['op_delay']:.1f} test2{ec}")
         if video_conn and state["send_video"] and now >= next_vid:
             next_vid = now + 0.05; frame += 1
             g = state['g2g']
             z = state.get('zone')
             if z and z[0] <= tel.get("x", -1e9) <= z[1] and abs(tel.get("y", 0) - z[2]) < 6: g = z[3]
             # 5.3: the 4th field is the car's tv echoed through camera and operator (here: the newest TEL.tv we saw)
-            vsend(f"G2G {frame} {g:.1f} cam1 {echo_tv()}")
+            vsend(f"G2G {frame} {g:.1f} cam1" + (f" {echo_tv()}" if state["tvcap"] else ""))
         if hook: hook(now)
 
 # ---- rogue-station mode: the vehicle must refuse a station it does not trust ---------------------------------
@@ -289,7 +292,7 @@ if args.scenario in ("all", "linkloss"):
 
 def fresh_start():
     """Stop, reset the vehicle to the start position, and re-arm."""
-    state.update(throttle=0.0, brake=1.0, send_cmd=True, g2g=120.0)
+    state.update(throttle=0.0, brake=1.0, send_cmd=True, g2g=120.0, echo=True, tvcap=True, op_delay=20.0, second=None, primary=True)
     for _ in range(40):
         pump(0.25)
         if tel.get("v", 1) < 0.05 and tel.get("mode") != "MRM": break
@@ -362,6 +365,13 @@ if args.scenario in ("all", "adversarial"):
     #     rogue-station step of integration_host.sh (--rogue-pki), run separately.
     check(fresh_start(), "fresh start (adversarial scenario)")
     state.update(throttle=0.0, g2g=120.0); pump(1.0)
+    # settle: the latency windows still hold post-restart samples; take the baseline only once v_max is steady
+    prev = None
+    for _ in range(20):
+        pump(0.5)
+        cur = tel.get("v_max")
+        if finite(cur) and finite(prev) and abs(cur - prev) < 0.1: break
+        prev = cur
 
     # (b) an AUTHENTICATED but compromised station sends non-finite / negative fields: must not move the car
     vmax_b = tel.get("v_max")
@@ -401,7 +411,7 @@ if args.scenario in ("all", "adversarial"):
     for k in ("loop", "floor"):             # contract: lat.loop / lat.floor; tolerate the top level too
         if k not in L and k in tel: L[k] = tel[k]
     check(L.get("loop", 0) > 0, f"(e) the car measures the command loop itself (lat.loop={L.get('loop')} ms)")
-    check(L.get("floor") in ("loop", "rtt") or L.get("total", 0) >= L.get("loop", 1e9),
+    check(L.get("floor") in ("loop", "vloop", "rtt") or L.get("total", 0) >= max(L.get("loop", 1e9), L.get("vloop", 0)),
           f"(e) g2g=0 cannot go below the car-measured loop (total={L.get('total')} loop={L.get('loop')} floor={L.get('floor')!r}; with g2g=120: {base})")
     state.update(g2g=120.0)
 
@@ -419,6 +429,73 @@ if args.scenario in ("all", "adversarial"):
     op = tel.get("op", "")
     check(isinstance(op, str) and '"' not in op and "}" not in op, f"(f) the id is not reflected raw in TEL (op={op!r})")
     check(fresh_start(), "(f) the vehicle still works afterwards (re-armed by the real station)")
+
+    # (g) 6.2: a client that omits the CMD echo and/or the G2G tv_cap has no valid latency. It cannot arm, and an armed
+    #     car performs an MRM (latency stale) as soon as the car-measured loop or video-loop sample goes stale.
+    check(fresh_start(), "fresh start ((g) client omits the echoes)")
+    lsend("INJECT reset 1"); pump(0.5)                                  # disarmed again
+    state.update(echo=False, tvcap=False); pump(1.2)                    # the loop / vloop samples age out (> 500 ms)
+    n = len(events)
+    for _ in range(8): lsend("ARM test1"); pump(0.3)
+    check(not tel.get("armed") and tel.get("mode") != "NORMAL", f"(g) with no CMD echo and no tv_cap the vehicle refuses to arm (armed={tel.get('armed')}, lat.stale={tel.get('lat', {}).get('stale')})")
+    check(has_event("ARM_REJECTED", n), "(g) ARM_REJECTED recorded")
+    state.update(echo=True, tvcap=True); pump(1.0)
+    check(arm(), "(g) arms again as soon as the echoes are sent")
+    for what, key in (("CMD echo (7th field)", "echo"), ("G2G tv_cap", "tvcap")):
+        check(fresh_start(), f"fresh start ((g) armed, then the client drops the {what})")
+        state.update(throttle=0.4); pump(2.0)
+        n = len(events)
+        state.update(**{key: False})
+        check(wait_for(lambda: has_event("MRM_START", n) or tel.get("mode") in ("MRM", "SAFE_STOP"), 3.0),
+              f"(g) armed car performs an MRM when the client stops sending the {what} (mrm_reason={tel.get('mrm_reason')!r})")
+        state.update(**{key: True})
+        for _ in range(40):
+            pump(0.25)
+            if tel.get("v", 1) < 0.05: break
+
+    # (h) 6.2: only the CONTROLLING station feeds the uplink window: a second station flooding op_delay = 0 must not dilute it
+    check(fresh_start(), "fresh start ((h) dilution)")
+    state.update(op_delay=250.0, g2g=200.0, throttle=0.2); pump(3.0)
+    L0 = dict(tel.get("lat", {})); base_up, base_tot = L0.get("up", 0), L0.get("total", 0)
+    check(base_up >= 200 and tel.get("op") == "test1" and tel.get("armed"), f"(h) baseline: controller test1, uplink p95 {base_up} ms, total {base_tot} ms")
+    def hook_h(now):
+        global seq
+        seq += 1
+        lsend(f"CMD {seq} 0.000 0.000 0.000 0.0 test2 {echo_tv()}")      # non-controlling station, op_delay = 0
+    pump(4.0, hook_h)
+    L1 = dict(tel.get("lat", {}))
+    check(L1.get("up", 0) >= base_up - 15 and L1.get("total", 0) >= base_tot - 25 and tel.get("op") == "test1",
+          f"(h) a non-controlling station flooding op_delay=0 does not lower lat.up / lat.total (up {base_up} -> {L1.get('up')}, total {base_tot} -> {L1.get('total')}, op={tel.get('op')})")
+    state.update(op_delay=20.0, g2g=120.0, throttle=0.0)
+
+    # (i) 6.1: ids of 16+ characters or with a dot are rejected, and a truncated form of them never acts as controller
+    check(fresh_start(), "fresh start ((i) bad ids)")
+    lsend("INJECT reset 1"); pump(0.5)                                   # nobody in control, so a rogue ARM could win
+    long_id, dot_id, long_dot = "abcdefghijklmnopq", "te.st1", "test1.evil.example"
+    bad = (long_id, dot_id, long_dot, "a" * 40)
+    def hook_i(now):
+        global seq
+        for b in bad:
+            seq += 1
+            lsend(f"CMD {seq} 0.500 0.000 0.000 20 {b} {echo_tv()}")
+    state["primary"] = False                                              # the real station is silent
+    n = len(events)
+    for b in bad: lsend(f"ARM {b}")
+    pump(2.5, hook_i)
+    for b in bad: lsend(f"ARM {b}")
+    pump(1.0, hook_i)
+    op = tel.get("op", "")
+    clipped = ("abcdefghijklmno", "abcdefghijklmnop", "te", "st1", "test1", "aaaaaaaaaaaaaaa")
+    check(not tel.get("armed") and tel.get("v", 99) < 0.5, f"(i) ARM / CMD with a 16+ character id or a dot are rejected: not armed, car did not move (armed={tel.get('armed')}, v={tel.get('v')})")
+    check(op not in clipped and op not in bad, f"(i) no clipped or different id became the controller (op={op!r})")
+    state["primary"] = True
+    check(fresh_start(), "(i) the real station can still arm afterwards")
+    state.update(throttle=0.3); pump(1.5)
+    nh = len(events)
+    for b in bad: lsend(f"HANDOVER test1 {b}")
+    pump(1.5)
+    check(tel.get("op") == "test1" and not has_event("HANDOVER", nh), f"(i) HANDOVER to a bad id is ignored (op={tel.get('op')!r})")
+    state.update(throttle=0.0)
 
 # ---- kill the video process during an MRM: the MRM completes regardless ----
 if args.scenario in ("all", "video") and args.kill_cmd:
