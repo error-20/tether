@@ -365,6 +365,13 @@ if args.scenario in ("all", "adversarial"):
     #     rogue-station step of integration_host.sh (--rogue-pki), run separately.
     check(fresh_start(), "fresh start (adversarial scenario)")
     state.update(throttle=0.0, g2g=120.0); pump(1.0)
+    # settle: the latency windows still hold post-restart samples; take the baseline only once v_max is steady
+    prev = None
+    for _ in range(20):
+        pump(0.5)
+        cur = tel.get("v_max")
+        if finite(cur) and finite(prev) and abs(cur - prev) < 0.1: break
+        prev = cur
 
     # (b) an AUTHENTICATED but compromised station sends non-finite / negative fields: must not move the car
     vmax_b = tel.get("v_max")
