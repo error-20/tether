@@ -343,13 +343,14 @@ function onMessage(c, op, payload) {
     }
     case 'g2g': {
       if (c.role !== 'operator') return;
+      // 6.1: a malformed id is refused whoever controls
+      if (m.cam !== undefined && m.cam !== null && !(typeof m.cam === 'string' && ID_RE.test(m.cam))) { stats.g2g_rej++; sendJSON(c, { type: 'error', error: 'bad id' }); return; }
       // 4.2: only the controlling operator's glass-to-glass counts (or any operator while nobody controls)
       const ctl = lastTel && typeof lastTel.op === 'string' ? lastTel.op : '';
       if (ctl && ctl !== '-' && ctl !== c.id) { stats.g2g_rej++; return; }
       const g = Math.round(num(m.g2g, 0, 60000, NaN));
       if (!Number.isFinite(g)) return;
       const fr = Math.round(num(m.frame, 0, 4294967295, 0));
-      if (m.cam !== undefined && m.cam !== null && !(typeof m.cam === 'string' && ID_RE.test(m.cam))) { stats.g2g_rej++; sendJSON(c, { type: 'error', error: 'bad id' }); return; }
       const cam = safeId(m.cam, 'cam');
       const tvc = Math.round(num(m.tv, 0, 9007199254740991, 0)); // frame header tv (5.3)
       stats.g2g_fwd++;
