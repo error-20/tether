@@ -515,7 +515,7 @@ Wall-clock age alone jumps after a stall. A count of the watchdog's *own* 10 ms 
 
 The timeout is a parameter. The compiled-in default is 50 ms for real hardware. The SLM configuration passes `-t 150` (see step 9) because the QEMU profile runs under nested virtualisation on a laptop.
 
-When the heartbeat is lost, the MRM executor commands a deterministic stop. `tether_mrm_command()` sets a constant 3.5 m/s² deceleration, steering back to straight and hazard lights on, and the executor writes it to the vehicle every tick. It releases only when an operator re-arms through the envelope while the car is at standstill.
+When the heartbeat is lost, the MRM executor commands a deterministic stop. `tether_mrm_command()` sets a constant 3.5 m/s² deceleration, steering held on the arc the car is on and hazard lights on, and the executor writes it to the vehicle every tick. It releases only when an operator re-arms through the envelope while the car is at standstill.
 
 > aside negative
 > The watchdog is deliberately conservative about *false trips*, but it will still stop the car if the VM stalls long enough that real time has passed and its own ticks also accumulate. TETHER fails safe: a degraded link or a stalled VM stops the car.

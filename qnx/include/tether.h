@@ -219,7 +219,7 @@ void tether_envelope_compute(const tether_profile_t *p, const tether_world_t *w,
 void tether_envelope_clamp(const tether_profile_t *p, const tether_vstate_t *s,
                            const tether_opcmd_t *op, tether_env_out_t *env,
                            tether_actuate_t *act);
-/* Deterministic MRM: controlled deceleration, steering back to straight. */
+/* Deterministic MRM: controlled deceleration, holding the arc the car is on. */
 void tether_mrm_command(const tether_profile_t *p, const tether_vstate_t *s,
                         tether_actuate_t *act);
 

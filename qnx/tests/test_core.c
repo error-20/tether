@@ -152,6 +152,29 @@ static void test_vehicle_and_mrm(void)
     CHECK(t < v0 / p.a_mrm + 0.6, "MRM time %.2f s", t);
     for (int i = 0; i < 100; i++) { tether_mrm_command(&p, &s, &a); tether_vehicle_step(&s, &a, &p, 0.01); }
     CHECK(s.v == 0.0, "holds at standstill");
+
+    /* MRM on a curve: the car stays on the arc it was driving (the path the
+     * envelope checked), it does not straighten out and leave the curve. */
+    tether_vehicle_init(&s, &w);
+    tether_actuate_t c = { 1.5, 0.06, false, SRC_OPERATOR };
+    for (int i = 0; i < 500; i++) tether_vehicle_step(&s, &c, &p, 0.01);
+    double st0 = s.steer, k = tan(st0) / p.wheelbase, h0 = s.hdg, o0 = s.odo;
+    CHECK(s.v > 5 && fabs(st0) > 0.05, "driving a curve before the MRM (v=%.1f steer=%.3f)", s.v, st0);
+    steps = 0;
+    double worst = 0;
+    while (s.v > 0.0 && steps < 2000) {
+        tether_mrm_command(&p, &s, &a); tether_vehicle_step(&s, &a, &p, 0.01); steps++;
+        if (fabs(s.steer - st0) > worst) worst = fabs(s.steer - st0);
+    }
+    CHECK(s.v == 0.0 && a.src == SRC_MRM && a.hazard, "MRM on a curve reaches standstill");
+    CHECK(worst < 0.005, "MRM holds the wheel angle on a curve (max deviation %.4f rad)", worst);
+    CHECK(NEAR(s.hdg - h0, k * (s.odo - o0), 0.02), "MRM stop follows the arc (heading change %.3f, arc %.3f)", s.hdg - h0, k * (s.odo - o0));
+    /* a wheel angle above the lateral-acceleration limit is brought down to it; non-finite state is safe */
+    tether_vstate_t f = s; f.v = 20.0; f.steer = 0.5;
+    tether_mrm_command(&p, &f, &a);
+    CHECK(a.steer <= atan(4.0 * p.wheelbase / 400.0) + 1e-9 && a.steer > 0, "MRM steering respects the lateral limit at speed (%.4f)", a.steer);
+    f.steer = NAN; tether_mrm_command(&p, &f, &a);
+    CHECK(a.steer == 0.0 && isfinite(a.accel), "MRM with non-finite steering state commands straight");
 }
 
 static void test_closed_loop_latency_response(void)

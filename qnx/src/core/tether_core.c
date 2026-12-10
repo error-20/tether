@@ -561,7 +561,17 @@ void tether_mrm_command(const tether_profile_t *p, const tether_vstate_t *s,
                         tether_actuate_t *act)
 {
     act->accel = s->v > 0.05 ? -p->a_mrm : -1.0;  /* hold at standstill */
-    act->steer = s->steer * 0.9;                   /* ease steering back to straight */
+    /* Hold the arc the car is on. The MRM has no lane or path information, so
+     * the only path it knows to be free is the one the envelope checked while
+     * the car was driving: the arc of the current wheel angle. Easing back to
+     * straight would leave that arc on a curve. The lateral-acceleration limit
+     * still applies (it only binds if the wheel angle was above it). */
+    double st = isfinite(s->steer) ? tether_clampd(s->steer, -p->steer_max, p->steer_max) : 0.0;
+    if (s->v > 1.0) {
+        double lim = atan(4.0 * p->wheelbase / (s->v * s->v));
+        st = tether_clampd(st, -lim, lim);
+    }
+    act->steer = st;
     act->hazard = true;
     act->src = SRC_MRM;
 }

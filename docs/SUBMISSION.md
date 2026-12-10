@@ -30,7 +30,7 @@ The demo loop is real: a phone is the car's camera, an iPad is the remote driver
   - SLM restarts any process that dies. A compiled QNX **security policy** (secpol) gives every process its own type, and only the envelope and the MRM executor may connect to the vehicle channel: the kernel refuses everyone else, root included. A second, independent check authorises actuation from kernel-supplied client credentials.
   - The image is built with `mkqnximage` and cross-compiled with `qcc`.
 - **Operator station:** a zero-dependency Node server (its own WebSocket implementation), plus three web apps for the phone, iPad and TV.
-- **Automation:** a one-command launcher, an autodrive "demo director" that runs the whole scenario hands-free, unit tests (122 checks, run on the host and on the QNX target), and end-to-end tests against the real QNX VM that inject faults with `slay -9`.
+- **Automation:** a one-command launcher, an autodrive "demo director" that runs the whole scenario hands-free, unit tests (128 checks, run on the host and on the QNX target), and end-to-end tests against the real QNX VM that inject faults with `slay -9`.
 
 ## Challenges
 
