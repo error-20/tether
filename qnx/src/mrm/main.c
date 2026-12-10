@@ -6,7 +6,7 @@
  *   - the envelope requests one (heartbeat pulse carries mode MRM + reason), or
  *   - the envelope's heartbeat is missing for 50 ms (envelope crashed, hung or killed).
  * The MRM is deterministic: constant controlled deceleration to standstill,
- * steering eased back to straight, hazard lights on, then hold the brake until
+ * steering held on the arc the car is on, hazard lights on, then hold the brake until
  * an operator re-arms through the envelope.
  *
  * SPDX-License-Identifier: Apache-2.0

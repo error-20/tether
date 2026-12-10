@@ -6,7 +6,7 @@ Since December 2025, remote driving has been legal on German public roads (StVFe
 
 Tether runs on the car. Every 10 ms it decides how fast the remote driver may go, given the delay **measured right now**, the braking physics and the free space ahead. It clamps the driver's commands to that envelope, and it stops the car on its own (a minimal risk maneuver, MRM) when the link, the video or the latency fails. Every intervention goes into a tamper-evident log.
 
-[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) ![QNX](https://img.shields.io/badge/QNX%20OS-8.0-red) ![target](https://img.shields.io/badge/target-x86__64%20QEMU%2FKVM-informational) ![tests](https://img.shields.io/badge/tests-122%20unit%20%2B%20end--to--end-success)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) ![QNX](https://img.shields.io/badge/QNX%20OS-8.0-red) ![target](https://img.shields.io/badge/target-x86__64%20QEMU%2FKVM-informational) ![tests](https://img.shields.io/badge/tests-128%20unit%20%2B%20end--to--end-success)
 
 ---
 
@@ -181,7 +181,7 @@ An external review and an independent audit found real flaws. Every claim was re
 
 The outcome is measured as well as designed for: a contact monitor in the envelope records any `COLLISION` (the car's 1.0 m footprint touching an obstacle) or `GEOFENCE_BREACH` as evidence. The end-to-end suites assert that neither ever happens.
 
-The MRM is deterministic: constant 3.5 m/s² deceleration, steering eased back to straight, hazard lights on, brake held at standstill. It ends only when an operator re-arms, which the envelope accepts only at standstill, with fresh latency below the threshold, a live command stream, and inside the approved area. Rejections are logged with their reason.
+The MRM is deterministic: constant 3.5 m/s² deceleration, steering held on the arc the car is on (the path the envelope checked), hazard lights on, brake held at standstill. It ends only when an operator re-arms, which the envelope accepts only at standstill, with fresh latency below the threshold, a live command stream, and inside the approved area. Rejections are logged with their reason.
 
 Defence in depth: envelope → MRM executor → vehicle failsafe. Each layer works when the one above it is gone.
 
@@ -233,7 +233,7 @@ On Windows, `scripts\tether.ps1 up` does the same through WSL, and also opens th
 
 ```bash
 cd qnx
-make test                      # 122 checks: envelope physics, clamping, geofence, MRM, anticipation, regulation, audit attacks, HMAC, keyed chain
+make test                      # 128 checks: envelope physics, clamping, geofence, MRM, anticipation, regulation, audit attacks, HMAC, keyed chain
 sh tests/integration_host.sh   # all 7 processes (POSIX emulation of message passing) + scripted station
 ```
 
@@ -297,7 +297,7 @@ Fault injection on the target:
 
 | Suite | Where | Checks |
 |---|---|---|
-| `tests/test_core.c` | host (gcc) **and QNX target** | 88: `v_max` satisfies `stop_dist(v_max) = d_free` across 36 (d, t) pairs; monotonic in latency and distance; 80 km/h cap; clamping (throttle clamped, braking passes); lateral-acceleration steering limit; geofence and obstacle ray geometry; closed loop at full throttle stops before the obstacle for 0.1/0.3/0.6 s latency; MRM stop distance and hold; latency window p95 and expiry; latency trend, connectivity map, anticipation only ever tightens; SHA-256 test vectors; tamper detection |
+| `tests/test_core.c` | host (gcc) **and QNX target** | 128 checks: `v_max` satisfies `stop_dist(v_max) = d_free` across 36 (d, t) pairs; monotonic in latency and distance; 80 km/h cap; clamping (throttle clamped, braking passes); lateral-acceleration steering limit; geofence and obstacle ray geometry; closed loop at full throttle stops before the obstacle for 0.1/0.3/0.6 s latency; MRM stop distance and hold; latency window p95 and expiry; latency trend, connectivity map, anticipation only ever tightens; SHA-256 test vectors; tamper detection |
 | `tests/integration_host.sh` | Linux host | all processes + a scripted TLS 1.3 station: 56 end-to-end checks, including adversarial ones (rogue-CA and rogue-name stations, non-finite and negative fields from an authenticated station, loosening INJECTs, a lying client, quoted ids) |
 | `tests/integration_qnx.sh` | **QNX 8.0 in QEMU** | 57 end-to-end checks on the target: unit tests on target, unauthorised actuation refused, every TLS handshake mutually verified, the same end-to-end scenarios (envelope, latency MRM, link loss, anticipation, two-operator handover, kills with real SLM restarts), zero collisions, hash chain verified on target |
 | `tests/secpol_verify.sh` | **QNX 8.0, secure image** | policy compiled into `/proc/boot/secpol.bin`; a root shell is refused at the vehicle channel by the kernel; then the full end-to-end suite on the secure system |
@@ -368,7 +368,7 @@ See [docs/DEMO.md](docs/DEMO.md) for the three-minute demo script.
 - **secpol scope.** The policy restricts channel connections, attaches and abilities for Tether's types. It was generated from the observed system and reviewed by `qnx/tests/secpol_review.py`, which enforces the vehicle-channel property and adds one path the suite cannot reliably exercise (link → MRM status while the envelope is down). Paths the suite never exercised would be refused in secure mode. Regenerate with `tests/secpol_generate.sh` after changing what the processes do. The default image (`SECPOL=no`) keeps the credential check only.
 - **Free space** comes from the world model (camera range, obstacles, geofence), not from perception on the video.
 - **Approved area.** The demo map's approved area ends on the north-west straight, so a full lap is not possible: the car stops at the boundary, which is the geofence demo. Use Reset vehicle to continue.
-- **The MRM does not follow the road.** During a minimal risk maneuver the executor brakes at 3.5 m/s² and eases the steering back to straight (`tether_mrm_command`: steering × 0.9 per 10 ms cycle). It has no lane or path information, so on a curve the stopping path leaves the arc the car was on. A production unit needs a stop-in-lane trajectory from the vehicle's own perception.
+- **The MRM holds the arc, it does not see the road.** During a minimal risk maneuver the executor brakes at 3.5 m/s² and holds the wheel angle (`tether_mrm_command`), so the car stops on the arc it was driving, which is the path the envelope checked for obstacles and the approved area. It has no lane or path information: where the road's curvature changes within the stopping distance, the car does not follow it. A production unit needs a stop-in-lane trajectory from the vehicle's own perception.
 - **Browser roles are self-declared.** Every page shares one session token, and a client that holds it chooses its own role (operator, camera or mission) in its `hello` message. The token keeps strangers out; it does not separate the roles from each other. The vehicle side is not affected: only the station's certificate is trusted there, and only the armed controller's commands act.
 - **Handover** (M6) is implemented in the envelope and the operator UI (`HANDOVER from to`, accepted only if the receiving station has a live command stream and latency is known). The end-to-end suite tests it with two scripted stations: rejection without a live stream, handover at speed, the old station going silent without an MRM, and the new operator braking. The live iPad → phone take is for the video.
 
