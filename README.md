@@ -93,7 +93,7 @@ Seven processes, started and supervised by SLM. Safety IPC is QNX synchronous me
 | OpenSSL 3 from the SDP | TLS 1.3 with mutual certificates and revocation on the link and video channels |
 | `mkqnximage` | bootable QNX 8.0 x86_64 image with Tether under `/data/tether` |
 
-QNX OS 8.0.0, SDP 8.0, toolchain `qcc -Vgcc_ntox86_64` (GCC 12.2.0). The QNX-specific code is every `#ifdef __QNXNTO__` block in `qnx/src/common/tipc.c`, `rt.c`, `latclient.c` and `qnx/src/latency/main.c`.
+**Evidence of QNX use.** QNX-specific source: every `#ifdef __QNXNTO__` block in [`qnx/src/common/tipc.c`](qnx/src/common/tipc.c) (message passing, pulses, timers), [`qnx/src/common/rt.c`](qnx/src/common/rt.c) (scheduling, runmasks), [`qnx/src/common/latclient.c`](qnx/src/common/latclient.c) and [`qnx/src/latency/main.c`](qnx/src/latency/main.c) (the resource manager); `ConnectClientInfoExt` in [`qnx/src/vehicle/main.c`](qnx/src/vehicle/main.c). QNX system configuration: the SLM file [`qnx/target/slm-tether.xml`](qnx/target/slm-tether.xml), the security policy [`qnx/target/secpol/tether.pol`](qnx/target/secpol/tether.pol) and the image build [`qnx/target/build-image.sh`](qnx/target/build-image.sh) (`mkqnximage`). The end-to-end suite and the demo run on the QNX target.
 
 ## Security
 
@@ -112,12 +112,18 @@ On the secure QNX image (security policy enforced), [docs/RESULTS.md](docs/RESUL
 - **30 of 30** network-impairment runs (good and degraded Wi-Fi, walking away, bursty cellular, handover spikes, link cut) with **no collision, never outside the approved area, and every link loss ending in a controlled stop**.
 - **149** unit checks, passing on the host and on the QNX target.
 - End-to-end suites on QNX: drive, latency envelope, latency stop, link-loss stop, process kills with SLM restart, handover between two stations, hash chain verified on target.
-- **Timing under load** ([docs/TIMING.md](docs/TIMING.md)): with every CPU saturated, the 100 Hz safety loop kept 96 % of its ticks within 250 µs of their period, a mean deviation 9 times lower than a default-priority loop running beside it.
 - CI on every push: unit and integration tests, station security checks, firmware build.
 
-## Quick start
+## Build and run
 
-Requirements: Windows 11 with WSL2 (Ubuntu 24.04) or Linux with KVM; QNX SDP 8.0 at `~/qnx800` (free QNX Everywhere licence); `qemu-system-x86_64`, `make`, `gcc`, `python3`, Node 18+.
+| | |
+|---|---|
+| **QNX version** | QNX OS 8.0.0, Software Development Platform 8.0 (free QNX Everywhere licence), installed at `~/qnx800` |
+| **Target** | x86_64 in QEMU with KVM, image built by `mkqnximage --type=qemu --arch=x86_64` |
+| **Toolchain** | `qcc -Vgcc_ntox86_64` (GCC 12.2.0), libraries `libsocket`, `libm`, OpenSSL 3 from the SDP |
+| **Host** | Windows 11 with WSL2 (Ubuntu 24.04) or Linux with KVM; `qemu-system-x86_64`, `make`, `gcc`, `python3`, Node 18+ |
+
+One command does everything:
 
 ```bash
 scripts/tether.sh up          # build, create the image, boot QNX, start the station; prints every URL
@@ -130,13 +136,24 @@ scripts/tether.sh down        # stop the Tether VM and the station
 
 Open the URLs that `up` prints: the **operator** page on an iPad or laptop (ARM, then tilt and pedals, or W/A/S/D), the **camera** page on a phone, the **mission** view on a TV. For a phone on mobile data, `scripts/tether.sh tunnel` opens a temporary public address. On Windows, `scripts\tether.ps1 up` does the same through WSL.
 
+Or step by step:
+
+```bash
+source ~/qnx800/qnxsdp-env.sh
+cd qnx
+make qnx                            # cross-compile with qcc -> build/qnx-x86_64/
+./target/build-image.sh             # mkqnximage: QNX 8.0 image with Tether in /data/tether, started by SLM
+HEADLESS=1 ./target/run-qemu.sh     # boot under KVM; ssh -p 2240 root@localhost
+./target/qnx-run.sh target/qnx-status.sh    # processes, priorities, /dev/tether/latency on the target
+cd .. && node station/server.js --http-port 8090    # the operator station
+```
+
 Run the tests alone:
 
 ```bash
 cd qnx && make test                 # 149 checks
 sh tests/integration_host.sh        # all seven processes + a scripted station
 ./tests/full_campaign.sh            # secure image, end-to-end on QNX, impairment matrix
-./tests/timing_bench.sh             # timing of the safety loop, quiet and under load
 ```
 
 ## Roadmap
@@ -154,7 +171,7 @@ station/        operator station server and the operator / camera / mission web 
 tools/          hands-free driver, impairment matrix, trip report, vehicle emulator, security checks
 scripts/        one-command launcher, preflight, PKI, tunnel
 hardware/       ESP32 RC-car firmware, wiring and bring-up
-docs/           ARCHITECTURE.md, PROTOCOL.md, RESULTS.md, TIMING.md, the QNX codelab, a sample trip report
+docs/           ARCHITECTURE.md, PROTOCOL.md, RESULTS.md, the QNX codelab, a sample trip report
 ```
 
 Learn the core idea step by step in the [QNX codelab](docs/codelab/tether-latency-envelope.md).
