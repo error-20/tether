@@ -22,7 +22,7 @@ CORE    := src/core/tether_core.c src/core/tether_chain.c
 COMMON  := src/common/tipc.c src/common/rt.c src/common/evq.c src/common/latclient.c src/common/udp.c src/common/tlschan.c
 
 BINS := tether-vehicle tether-envelope tether-mrm tether-latency tether-recorder \
-        tether-link tether-video tether-ctl tether-verify test_core
+        tether-link tether-video tether-ctl tether-verify tether-rtbench test_core
 
 all: $(addprefix $(OUT)/,$(BINS))
 
@@ -35,6 +35,7 @@ $(OUT)/tether-link:     src/link/main.c     $(CORE) $(COMMON)
 $(OUT)/tether-video:    src/video/main.c    $(CORE) $(COMMON)
 $(OUT)/tether-ctl:      src/tools/tether_ctl.c    $(CORE) $(COMMON)
 $(OUT)/tether-verify:   src/tools/tether_verify.c $(CORE) $(COMMON)
+$(OUT)/tether-rtbench:  src/tools/tether_rtbench.c $(CORE) $(COMMON)
 $(OUT)/test_core:       tests/test_core.c   $(CORE) $(COMMON)
 
 $(OUT)/%: | $(OUT)

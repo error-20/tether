@@ -5,7 +5,7 @@
  *
  * Joins the station as a real operator (plus a camera and a "mission" console), speaking the
  * browser protocol of docs/PROTOCOL.md, and drives the car around the map with pure pursuit.
- * It exercises the REAL relay path: synthetic camera frames -> station -> operator -> g2g -> QNX.
+ * It exercises the REAL relay path: virtual camera frames -> station -> operator -> g2g -> QNX.
  *
  *   node tools/autodrive.js --scenario drive --seconds 30
  *   node tools/autodrive.js --scenario demo  [--captions demo.srt] [--ssh-kill]
@@ -17,7 +17,7 @@
  *   --id autopilot                  operator id (the camera is <id>-cam, the console <id>-dir; ids are [A-Za-z0-9_-]{1,15}, 6.1)
  *   --speed 50                      cruise speed, km/h (the vehicle envelope clamps it anyway)
  *   --seconds N | --minutes N       duration (drive: default until Ctrl-C; soak: default 3 min)
- *   --no-camera                     do not stream synthetic frames (use when a real phone is the camera)
+ *   --no-camera                     do not stream virtual frames (use when a real phone is the camera)
  *   --captions file.srt             write the demo narration as SRT subtitles
  *   --pace 1.0                      demo time scale (0.5 = twice as fast)
  *   --ssh-kill                      demo: also slay tether-video / tether-envelope on the QNX target (WSL only)
@@ -393,7 +393,7 @@ async function ensureArmed(timeoutMs, label) {
   return until(() => tel().armed && /NORMAL|LIMITED/.test(tel().mode || ''), timeoutMs, label || 'armed');
 }
 
-// ---------------------------------------------------------------- synthetic camera
+// ---------------------------------------------------------------- virtual camera
 // 1x1 JPEG (baseline, valid); the station only relays the bytes. g2g here is capture -> relay -> receive,
 // without browser decode/draw time, so it is a lower bound of what a real operator page measures.
 const JPEG = Buffer.from('/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=', 'base64');
@@ -618,12 +618,12 @@ process.on('SIGTERM', () => finish(results.some(r => !r.ok && !r.soft) ? 1 : 0))
     await mission.connect();
     if (O.camera) { cam = new Conn('camera', O.id.slice(0, 11) + '-cam'); cam.onMsg = () => { }; await cam.connect(); }
   } catch (e) { console.error('cannot connect to ' + O.url + ': ' + (e.message || e.code || (e.errors && e.errors[0] && e.errors[0].code) || e)); process.exit(2); }
-  log(`connected to ${O.url} as operator '${O.id}'${O.camera ? ' + synthetic camera' : ''} (clock rtt ${op.rtt.toFixed(1)} ms, offset ${op.offset.toFixed(0)} ms)`);
+  log(`connected to ${O.url} as operator '${O.id}'${O.camera ? ' + virtual camera' : ''} (clock rtt ${op.rtt.toFixed(1)} ms, offset ${op.offset.toFixed(0)} ms)`);
   setInterval(tick, 20);
   if (O.camera) setInterval(sendFrame, 50);
   setInterval(live, 500);
   const okMap = await until(() => W.map && P && W.tel, 15000, 'map + telemetry from the vehicle');
-  if (!okMap) { console.error('no vehicle telemetry/map: is the vehicle (or tools/mock-vehicle.js) connected to this station?'); return finish(2); }
+  if (!okMap) { console.error('no vehicle telemetry/map: is the vehicle (or tools/vehicle-emulator.js) connected to this station?'); return finish(2); }
   try {
     if (O.scenario === 'drive') await scenDrive();
     else if (O.scenario === 'soak') await scenSoak();

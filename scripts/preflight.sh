@@ -39,7 +39,7 @@ if [ -f "$PKI/ca.crt" ]; then
     else bad "$c.crt expires within 7 days"; fi
   done
   [ "$(tr -dc 0-9a-f < "$PKI/esp32.key" 2>/dev/null | wc -c)" -eq 64 ] && ok "esp32.key present (64 hex)" || warn "esp32.key missing or malformed (only needed for the RC car)"
-  grep -q 'REPLACE_WITH_64_HEX' "$ROOT/hardware/esp32-rc/config.h" && warn "hardware/esp32-rc/config.h still has the placeholder key (only matters if you flash the RC car)"
+  grep -q 'REPLACE_WITH_64_HEX' "$ROOT/hardware/esp32-rc/config.h" && warn "hardware/esp32-rc/config.h still has the example key (only matters if you flash the RC car)"
 else
   bad "no PKI at $PKI (run scripts/gen-pki.sh, then rebuild the image)"
 fi

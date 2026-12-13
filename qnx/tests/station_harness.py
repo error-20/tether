@@ -5,8 +5,8 @@ Plays the station side of docs/PROTOCOL.md section 5: TLS 1.3 servers on the lin
 certificates), newline-framed messages, to which tether-link and tether-video connect as clients. It asserts that the
 vehicle side reacts correctly.
 
-  python3 fake_station.py --pki <dir> [--scenario all|drive|latency|linkloss|video|adversarial]
-  python3 fake_station.py --pki <dir> --rogue-pki <dir2> [--rogue-cert-name vehicle]    (see below)
+  python3 station_harness.py --pki <dir> [--scenario all|drive|latency|linkloss|video|adversarial]
+  python3 station_harness.py --pki <dir> --rogue-pki <dir2> [--rogue-cert-name vehicle]    (see below)
 
 <dir> holds ca.crt, station.crt, station.key (scripts/gen-pki.sh). The server requires a client certificate that chains
 to ca.crt (CN tether-vehicle), TLS 1.3 only.
@@ -17,7 +17,7 @@ different CA, CN tether-station), or with --rogue-cert-name vehicle the real CA'
 Client certificates are not required in this mode, so a vehicle that wrongly accepted the station would complete the
 handshake and start sending HELLO/TEL. PASS = no handshake completes and no data arrives within --rogue-seconds.
 
-The "adversarial" scenario plays a compromised but authenticated station (docs/AUDIT.md) and asserts the vehicle stays
+The "adversarial" scenario plays a compromised but authenticated station and asserts the vehicle stays
 safe. Replay of old datagrams (v4 case (c)) is covered by TLS 1.3 itself: records are sequence-numbered and
 authenticated per connection, and every reconnect negotiates fresh keys; a replayed record kills the connection. The
 wire-tamper cases of v4 (a) are likewise impossible above TLS and are no longer tested here.
@@ -42,7 +42,7 @@ ap.add_argument("--rogue-seconds", type=float, default=8.0)
 args = ap.parse_args()
 
 if not args.pki:
-    print("fake_station: --pki <dir> is required (scripts/gen-pki.sh)", file=sys.stderr); sys.exit(2)
+    print("station_harness: --pki <dir> is required (scripts/gen-pki.sh)", file=sys.stderr); sys.exit(2)
 P = lambda n: os.path.join(args.pki, n)
 
 def make_ctx():
@@ -362,7 +362,7 @@ if args.scenario in ("all", "handover"):
     state["second"] = None; state["primary"] = True; pump(0.5)
 
 
-# ---- adversarial: attacker on the wire, and a compromised station (docs/AUDIT.md) ------------------------
+# ---- adversarial: attacker on the wire, and a compromised station ------------------------
 if args.scenario in ("all", "adversarial"):
     import re
     def finite(x): return isinstance(x, (int, float)) and math.isfinite(x)

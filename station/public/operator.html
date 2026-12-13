@@ -78,7 +78,7 @@ body{overflow:hidden;touch-action:none;position:fixed;inset:0}
 <div id="mrmFlash"></div>
 <div id="top">
   <div id="tl" class="panel">
-    <div id="viewlabel" class="syn">SYNTHETIC VIEW</div>
+    <div id="viewlabel" class="syn">VIRTUAL VIEW</div>
     <div class="row"><span>Station link</span><b id="sLink">--</b></div>
     <div class="row"><span>Vehicle link / video</span><b id="sVeh">--</b></div>
     <div class="row"><span>Control</span><b id="sOp">--</b></div>
@@ -186,11 +186,11 @@ function raf() {
     vctx.drawImage(bmp, (W - dw) / 2, (H - dh) / 2, dw, dh);
     if (newFrame) { newFrame = false; pendingMeasure = bmpHdr; }
   } else {
-    T.drawSynthetic(vctx, W, H, tel, map, {});
+    T.drawVirtual(vctx, W, H, tel, map, {});
   }
   const lab = $('viewlabel');
   if (live) { lab.className = 'live'; lab.textContent = 'LIVE CAMERA ' + (bmpHdr.cam || ''); }
-  else { lab.className = 'syn'; lab.textContent = bmp ? 'SYNTHETIC VIEW (camera lost)' : 'SYNTHETIC VIEW'; }
+  else { lab.className = 'syn'; lab.textContent = bmp ? 'VIRTUAL VIEW (camera lost)' : 'VIRTUAL VIEW'; }
 }
 
 // ------------------------------------------------------------------ inputs

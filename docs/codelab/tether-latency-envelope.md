@@ -33,11 +33,9 @@ The system is seven processes. The two that matter most are `tether-envelope` (p
 
 ![Mission view: map, stopping-distance cone, v / v_max / cap, latency chart, event log](images/mission-view.png)
 
-<!-- SCREENSHOT PLACEHOLDER: capture mission.html while driving; save as docs/codelab/images/mission-view.png -->
 
 ![Latency chart rising while the v_max line falls](images/latency-vs-vmax.png)
 
-<!-- SCREENSHOT PLACEHOLDER: mission view during the impairment panel's "Wi-Fi degrading" scenario -->
 
 ### What you'll need
 
@@ -56,7 +54,7 @@ The system is seven processes. The two that matter most are `tether-envelope` (p
 - How SLM restarts failed processes and why its dependencies are stateless
 
 > aside negative
-> **Honest limits.** QNX OS 8.0 has no adaptive partitioning (APS) and TETHER does not use it; isolation here comes from separate processes, strict priorities, runmasks and sporadic budgets. The vehicle is simulated. QEMU on a laptop is not a real-time platform. Every latency number in this codelab is the network's and the video pipeline's, measured by TETHER's own software. They are **not** QNX benchmarks and say nothing about QNX performance or about any other operating system.
+> **Note.** QNX OS 8.0 has no adaptive partitioning (APS) and TETHER does not use it; isolation here comes from separate processes, strict priorities, runmasks and sporadic budgets. The vehicle is simulated. QEMU on a laptop is not a real-time platform. Every latency number in this codelab is the network's and the video pipeline's, measured by TETHER's own software. They are **not** QNX benchmarks and say nothing about QNX performance or about any other operating system.
 
 ## Set up SDP 8.0 and a QEMU image
 Duration: 10:00
@@ -72,7 +70,7 @@ source ~/qnx800/qnxsdp-env.sh
 Optionally run the host unit tests first. They use a POSIX emulation of message passing, so they work without QNX:
 
 ```bash
-make test        # 122 checks: envelope physics, clamping, geofence, MRM, regulation, audit attacks, keyed chain
+make test        # 149 checks: envelope physics, clamping, geofence, MRM, regulation, adversarial inputs, keyed chain
 ```
 
 Cross-compile for QNX with `qcc`. The `Makefile` selects the QNX toolchain with one variable:

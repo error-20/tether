@@ -10,7 +10,7 @@
  * token/role combination is refused (WS hello and HTTP pages/APIs), the right ones are accepted, a camera or mission
  * token cannot drive, the launcher is loopback/admin only, and the camera sensor delay (7.2) is clamped and only ever
  * added to g2g. Protocol 9: perc / gps messages only from the camera role, malformed values dropped, rate caps (10 / 5 Hz),
- * and (when a vehicle or mock is connected) a camera perc makes TEL.perc.on and a gps fix makes TEL.shadow.on. Exit code 0 / 1.
+ * and (when a vehicle or emulator is connected) a camera perc makes TEL.perc.on and a gps fix makes TEL.shadow.on. Exit code 0 / 1.
  */
 const net = require('net'), crypto = require('crypto'), fs = require('fs');
 const path = require('path');
@@ -188,7 +188,7 @@ const status = async () => JSON.parse(await new Promise(r => { require('http').g
     cam.s.write(Buffer.concat(pb)); cam.s.write(Buffer.concat(gb)); await sleep(300); const c1 = await cnt(), el = (Date.now() - tp) / 1000;
     check('perc flood (300 in one burst) is capped near 10 Hz and a gps flood near 5 Hz', c1.perc_fwd - c0.perc_fwd <= 10 * el + 4 && c1.gps_fwd - c0.gps_fwd <= 5 * el + 3 && c1.perc_fwd - c0.perc_fwd >= 1 && c1.perc_rate - c0.perc_rate > 250 && c1.gps_rate - c0.gps_rate > 250, `perc +${c1.perc_fwd - c0.perc_fwd} (rate-dropped ${c1.perc_rate - c0.perc_rate}), gps +${c1.gps_fwd - c0.gps_fwd} (rate-dropped ${c1.gps_rate - c0.gps_rate}) in ${el.toFixed(2)} s`);
     await sleep(1500);
-    // end to end through the vehicle (mock or QNX): needs a connected vehicle that implements protocol 9
+    // end to end through the vehicle (emulator or QNX): needs a connected vehicle that implements protocol 9
     const tel0 = (await status()).tel;
     if (!tel0 || tel0.age_ms > 1500) check('perc/gps end to end (skipped: no vehicle connected)', true, 'skipped');
     else {

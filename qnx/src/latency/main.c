@@ -36,7 +36,7 @@ static void compute(tether_latency_t *o)
     o->up_age_ms  = g_win[1].last_ns ? (now - g_win[1].last_ns) / 1e6 : 1e9;
     o->sum_ms = o->g2g_p95 + o->up_p95;
     o->trend_ms_s = tether_latwin_trend(&g_win[0], now, 1000.0) + tether_latwin_trend(&g_win[1], now, 1000.0);
-    /* Car-side floor (audit claim 3): the client-reported sum may not go below
+    /* Car-side floor (hardening): the client-reported sum may not go below
      * the operator loop and the station round trip the car measures itself. */
     double lmean, lp95, llast;
     int ln = tether_latwin_stats(&g_win[2], now, 2000.0, &lmean, &lp95, &llast);
@@ -55,7 +55,7 @@ static void compute(tether_latency_t *o)
     if (o->loop_ms > o->total_ms)  { o->total_ms = o->loop_ms;  o->floor = 1; }
     if (o->vloop_ms > o->total_ms) { o->total_ms = o->vloop_ms; o->floor = 3; }
     if (o->rtt_ms > o->total_ms)   { o->total_ms = o->rtt_ms;   o->floor = 2; }
-    /* Round-2 audit H2: the car-measured paths are MANDATORY. A client that
+    /* The car-measured paths are MANDATORY. A client that
      * omits its echoes (or a video channel without real frames) leaves the
      * latency invalid: it cannot arm, and an armed car performs an MRM. */
     bool car_fresh = o->loop_age_ms < g_prof.lat_stale_ms &&
@@ -179,7 +179,7 @@ int main(int argc, char **argv)
     g_iofuncs.read = io_read;
     g_iofuncs.devctl = io_devctl;
     /* Writers: tether-link and tether-video (gid 1102). Readers: the envelope
-     * (devctl). Nobody else may write samples (audit: it was 0666). */
+     * (devctl). Nobody else may write samples. */
     iofunc_attr_init(&g_attr, S_IFCHR | 0664, NULL, NULL);
     g_attr.uid = TETHER_UID_SVC;
     g_attr.gid = TETHER_UID_NET;

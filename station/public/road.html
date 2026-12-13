@@ -102,7 +102,7 @@ function updateHud(now) {
 function frame(now) {
   fit();
   const p = pose(now);
-  T.drawSynthetic(ctx, cv.width, cv.height, p, map, { noHood: true });
+  T.drawVirtual(ctx, cv.width, cv.height, p, map, { noHood: true });
   if (hud) updateHud(now);
   requestAnimationFrame(frame);
 }

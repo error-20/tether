@@ -6,7 +6,7 @@
  * Runs under SCHED_SPORADIC (prio 35, budget 2 ms per 10 ms, then prio 8):
  * high enough to keep video timing fresh, but a runaway video process cannot
  * take CPU from the link, the recorder or anything else above prio 8.
- * Send SIGUSR1 to make it spin (simulated runaway) to show the budget at work;
+ * Send SIGUSR1 to make it spin (runaway load test) to show the budget at work;
  * send SIGKILL to show SLM restarting it while the MRM stops the car.
  *
  * SPDX-License-Identifier: Apache-2.0
@@ -93,7 +93,7 @@ int main(int argc, char **argv)
         }
         if (g_burn != was_burning) {
             was_burning = g_burn;
-            tlog(g_burn ? "SIMULATED RUNAWAY: spinning (sporadic budget caps us)" : "runaway stopped");
+            tlog(g_burn ? "RUNAWAY LOAD TEST: spinning (sporadic budget caps us)" : "runaway stopped");
         }
         if (g_burn) {   /* spin ~50 ms between polls */
             uint64_t until = tether_now_ns() + 50000000ull;

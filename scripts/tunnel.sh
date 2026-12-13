@@ -11,7 +11,7 @@
 #  * Cloudflare terminates TLS for the tunnel and therefore sees the traffic, including the ?k=<token> URLs and the camera video.
 #    Quick tunnels have no SLA. Treat the printed URLs as secrets; rotate the tokens (delete station/.tokens, restart) afterwards.
 #  * The tunnel address stays private only as long as nobody has it, the role tokens are the access control. A leaked camera
-#    token lets someone feed the station fake camera frames, perception and GPS; a leaked mission/operator token is worse.
+#    token lets someone feed the station forged camera frames, perception and GPS; a leaked mission/operator token is worse.
 #  * The launcher (/ and /api/launcher, which lists every token) stays loopback-only: through the tunnel the request carries
 #    X-Forwarded-For / Cf-* headers and a public Host, and the station refuses it (admin token only).
 #  * The WebSocket Origin check is left as it is: cloudflared passes the public name through as Host (its default) and the browser

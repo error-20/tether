@@ -57,7 +57,7 @@ static void mirror_send(int fd, const tether_vstate_t *st)
 }
 
 /* S <seq_echo> <rssi> <mv> <nonce> |E <mac>: the nonce is learned ONLY from an
- * authenticated status packet (round-2 audit: a spoofed S could stall the car). */
+ * authenticated status packet (a spoofed S must not be able to stall the car). */
 static void mirror_poll(int fd)
 {
     char b[256];

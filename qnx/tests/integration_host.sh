@@ -49,22 +49,22 @@ vstart() {
 
 rc=0
 echo "== rogue station 1: certificate from a different CA (the vehicle must never connect)"
-python3 tests/fake_station.py --pki $PKI --rogue-pki $ROGUE --link-port 47100 --video-port 47101 --rogue-seconds 6 || rc=1
+python3 tests/station_harness.py --pki $PKI --rogue-pki $ROGUE --link-port 47100 --video-port 47101 --rogue-seconds 6 || rc=1
 echo "== rogue station 2: real CA, wrong name (vehicle.crt presented as the station)"
-python3 tests/fake_station.py --pki $PKI --rogue-pki $ROGUE --rogue-cert-name vehicle --link-port 47100 --video-port 47101 --rogue-seconds 6 || rc=1
+python3 tests/station_harness.py --pki $PKI --rogue-pki $ROGUE --rogue-cert-name vehicle --link-port 47100 --video-port 47101 --rogue-seconds 6 || rc=1
 
 echo "== rogue station 3: real CA, correct name, but the station certificate is REVOKED (the vehicle must not connect)"
 vstart "$REVARGS -R $REVPKI/ca.crl" -revoked
-python3 tests/fake_station.py --pki $PKI --rogue-pki $REVPKI --rogue-label "REVOKED station certificate (valid chain and name, listed in the CRL)" --link-port 47100 --video-port 47101 --rogue-seconds 6 || rc=1
+python3 tests/station_harness.py --pki $PKI --rogue-pki $REVPKI --rogue-label "REVOKED station certificate (valid chain and name, listed in the CRL)" --link-port 47100 --video-port 47101 --rogue-seconds 6 || rc=1
 grep -q "station certificate is REVOKED" $LOG/link-revoked.log && grep -q "station certificate is REVOKED" $LOG/video-revoked.log \
   && echo "PASS tether-link and tether-video both logged the revocation" || { echo "FAIL vehicle did not log the revocation distinctly"; rc=1; }
-echo "== control for 3: the same revoked certificate is accepted when the vehicle is given no CRL (fake_station must report that it connected)"
+echo "== control for 3: the same revoked certificate is accepted when the vehicle is given no CRL (station_harness must report that it connected)"
 vstart "$REVARGS" -nocrl
-python3 tests/fake_station.py --pki $PKI --rogue-pki $REVPKI --link-port 47100 --video-port 47101 --rogue-seconds 4 > $LOG/control.out 2>&1
+python3 tests/station_harness.py --pki $PKI --rogue-pki $REVPKI --link-port 47100 --video-port 47101 --rogue-seconds 4 > $LOG/control.out 2>&1
 if grep -q "handshakes completed [1-9]" $LOG/control.out; then echo "PASS control: without -R the revoked certificate is accepted, so the refusal above is the CRL"; else echo "FAIL control: vehicle refused the revoked certificate without a CRL"; cat $LOG/control.out; rc=1; fi
 echo "== rogue station 4: valid station certificate, but the CRL has expired (fail closed: the vehicle must not connect)"
 vstart "$TLSARGS_EXP" -expired
-python3 tests/fake_station.py --pki $PKI --rogue-pki $PKI --rogue-label "valid station certificate while the vehicle's CRL has expired" --link-port 47100 --video-port 47101 --rogue-seconds 6 || rc=1
+python3 tests/station_harness.py --pki $PKI --rogue-pki $PKI --rogue-label "valid station certificate while the vehicle's CRL has expired" --link-port 47100 --video-port 47101 --rogue-seconds 6 || rc=1
 grep -q "CRL .* is EXPIRED" $LOG/link-expired.log && grep -q "failing closed" $LOG/link-expired.log \
   && echo "PASS tether-link logged the expired CRL and failed closed" || { echo "FAIL expired CRL not reported distinctly"; rc=1; }
 
@@ -72,7 +72,7 @@ echo "== genuine station: restart the vehicle clients with the CRL, then the ful
 vstart "$TLSARGS" ""
 sleep 1
 echo "== genuine station: full scenario run"
-python3 tests/fake_station.py --pki $PKI --link-port 47100 --video-port 47101 \
+python3 tests/station_harness.py --pki $PKI --link-port 47100 --video-port 47101 \
   --kill-cmd "pkill -9 -x tether-video; sleep 0.5; $B/tether-video $TLSARGS -s 127.0.0.1 -p 47101 >> $LOG/video.log 2>&1 &" \
   --kill-env-cmd "pkill -9 -x tether-envelope" || rc=1
 # keyed chain + authenticated head: detects edits, truncation, an empty log and rehashing (docs/PROTOCOL.md 4.6)

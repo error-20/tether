@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TETHER: Linux tc netem helper for the impairment matrix.      *** UNTESTED: needs root, not run by its author ***
+# TETHER: Linux tc netem helper for the impairment matrix.  (needs root)
 #
 #   sudo scripts/netem.sh apply [--iface lo] --delay 120 [--jitter 40] [--loss 2] [--ports 8090,47000,47001]
 #   sudo scripts/netem.sh clear [--iface lo] [--ports ...]
@@ -16,7 +16,7 @@
 # travel over loopback (`lo`) inside WSL. tc on `lo` therefore impairs "everything" between those processes.
 # `lo` is the default; use --iface for a real NIC when the vehicle (or the browsers) are on another machine (e.g. eth0).
 #
-# Notes and caveats
+# Notes
 #  * netem shapes EGRESS only. On `lo` every packet leaves once, so the delay is applied once per hop: the operator
 #    command path crosses two hops (browser/tool -> station, station -> QEMU) and sees ~2x the delay, TEL sees 1x.
 #  * Loss on the TCP websocket is retransmitted by TCP (it shows up as delay spikes, not missing commands); loss on the

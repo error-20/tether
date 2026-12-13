@@ -212,9 +212,9 @@
   }
   T.pointInPoly = pointInPoly;
 
-  // ------------------------------------------------------------ synthetic forward view
+  // ------------------------------------------------------------ virtual forward view
   /** Perspective view from the car, rendered from TEL + MAP. */
-  T.drawSynthetic = function (ctx, W, H, tel, map, opts) {
+  T.drawVirtual = function (ctx, W, H, tel, map, opts) {
     opts = opts || {};
     const horizon = H * 0.44, f = W * 0.82, camH = 1.35, NEAR = 0.7;
     // sky
