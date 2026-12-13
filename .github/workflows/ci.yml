@@ -96,7 +96,7 @@ jobs:
           mkdir -p "$HOME/arduino-cli"
           curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR="$HOME/arduino-cli" sh -s "$ARDUINO_CLI_VERSION"
           echo "$HOME/arduino-cli" >> "$GITHUB_PATH"
-      - name: Install ESP32 core (the sketch uses only core libraries: WiFi, mbedTLS/PSA)
+      - name: Install ESP32 core (the sketch uses only core libraries, WiFi and mbedTLS/PSA)
         run: |
           arduino-cli config init
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
