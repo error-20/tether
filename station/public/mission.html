@@ -184,7 +184,8 @@ const conn = T.connect({ role: 'mission', id: 'tv', subscribeVideo: true, onBina
     tel = m; const L = m.lat || {};
     hist.push({ t: performance.now(), g: L.g2g, u: L.up, tot: L.total, used: L.used, ant: L.ant });
     if (hist.length > 700) hist.shift();
-    const last = trail[trail.length - 1];
+    let last = trail[trail.length - 1];
+    if (last && Math.hypot(m.x - last[0], m.y - last[1]) > 15) { trail.length = 0; last = null; }   // reset: new trail, no joining line
     if (!last || Math.hypot(m.x - last[0], m.y - last[1]) > 0.8) { trail.push([m.x, m.y]); if (trail.length > 500) trail.shift(); }
   },
   map: m => { map = m; }, cov: m => { cov = m; }, status: s => { status = s; syncImpair(s.impair); },
