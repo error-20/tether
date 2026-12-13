@@ -93,23 +93,60 @@ echo
 if [ "$CHECK" = 1 ]; then
   say "checking through the public address ..."
   PUB_HOST="$HOST" PUB_TOK="$TC" node -e '
+// Checks the station THROUGH the public address. The name is resolved with public resolvers (as a phone on
+// mobile data would), not the local one: a WSL/Windows resolver can keep answering "not found" for a name
+// that did not exist a second ago.
+const https = require("https"), dns = require("dns").promises, crypto = require("crypto");
 const host = process.env.PUB_HOST, tok = process.env.PUB_TOK;
 const out = (ok, msg) => console.log((ok ? "  PASS " : "  FAIL ") + msg);
-(async () => {
-  let ok = true;
-  const r1 = await fetch("https://" + host + "/api/launcher").catch(e => ({ status: "error " + e.message }));
-  out(r1.status === 401, "launcher through the tunnel is refused (HTTP " + r1.status + ")"); ok = ok && r1.status === 401;
-  const r2 = await fetch("https://" + host + "/camera.html?k=" + tok).catch(e => ({ status: "error " + e.message }));
-  out(r2.status === 200, "camera page opens with the camera token (HTTP " + r2.status + ")"); ok = ok && r2.status === 200;
-  const r3 = await fetch("https://" + host + "/camera.html").catch(e => ({ status: "error " + e.message }));
-  out(r3.status === 401, "camera page without a token is refused (HTTP " + r3.status + ")"); ok = ok && r3.status === 401;
-  if (typeof WebSocket === "undefined") { out(true, "WebSocket check skipped (needs Node 22+)"); process.exit(ok ? 0 : 1); }
-  const hello = await new Promise(res => {
-    const ws = new WebSocket("wss://" + host + "/ws"); const t = setTimeout(() => res("timeout"), 8000);
-    ws.onopen = () => ws.send(JSON.stringify({ type: "hello", role: "camera", id: "tunnelchk", token: tok }));
-    ws.onmessage = e => { if (/"type":"status"/.test(String(e.data))) { clearTimeout(t); ws.close(); res("status"); } };
-    ws.onclose = e => { clearTimeout(t); res("closed " + e.code); }; ws.onerror = () => { };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function resolveIp() {
+  let last = "";
+  for (let i = 0; i < 45; i++) {
+    for (const srv of ["1.1.1.1", "8.8.8.8"]) {
+      try { const r = new dns.Resolver({ timeout: 2000, tries: 1 }); r.setServers([srv]); const a = await r.resolve4(host); if (a.length) return a[0]; }
+      catch (e) { last = e.code || e.message; }
+    }
+    await sleep(2000);
+  }
+  throw new Error(last);
+}
+const get = (ip, path) => new Promise(res => {
+  const q = https.request({ host: ip, servername: host, port: 443, path, method: "GET", headers: { Host: host }, timeout: 10000 },
+    r => { r.resume(); res(r.statusCode); });
+  q.on("timeout", () => q.destroy(new Error("timeout"))); q.on("error", e => res("error " + (e.code || e.message))); q.end();
+});
+const wsHello = ip => new Promise(res => {
+  const key = crypto.randomBytes(16).toString("base64");
+  const q = https.request({ host: ip, servername: host, port: 443, path: "/ws", headers: { Host: host, Origin: "https://" + host,
+    Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": key }, timeout: 10000 });
+  const t = setTimeout(() => { q.destroy(); res("timeout"); }, 12000);
+  q.on("response", r => { clearTimeout(t); res("HTTP " + r.statusCode); });
+  q.on("error", e => { clearTimeout(t); res("error " + (e.code || e.message)); });
+  q.on("upgrade", (r, sock) => {
+    const p = Buffer.from(JSON.stringify({ type: "hello", role: "camera", id: "tunnelchk", token: tok }));
+    const mask = crypto.randomBytes(4), hdr = p.length < 126 ? Buffer.from([0x81, 0x80 | p.length]) : Buffer.from([0x81, 0xfe, p.length >> 8, p.length & 255]);
+    const body = Buffer.from(p.map((b, i) => b ^ mask[i % 4]));
+    sock.write(Buffer.concat([hdr, mask, body]));
+    let buf = "";
+    sock.on("data", d => { buf += d.toString("latin1"); if (buf.includes("\"type\":\"status\"")) { clearTimeout(t); sock.destroy(); res("status"); } });
+    sock.on("close", () => { clearTimeout(t); res("closed"); });
   });
+  q.end();
+});
+(async () => {
+  let ok = true, ip;
+  try { ip = await resolveIp(); } catch (e) { out(false, "public name resolves (public DNS: " + e.message + " after 90 s)"); process.exit(1); }
+  let s0 = "";
+  for (let i = 0; i < 20; i++) { s0 = await get(ip, "/api/info"); if (s0 === 200) break; await sleep(2000); }
+  out(s0 === 200, "public address reachable, the station answers (HTTP " + s0 + ")"); if (s0 !== 200) process.exit(1);
+  const r1 = await get(ip, "/api/launcher");
+  out(r1 === 401, "launcher through the tunnel is refused (HTTP " + r1 + ")"); ok = ok && r1 === 401;
+  const r2 = await get(ip, "/camera.html?k=" + tok);
+  out(r2 === 200, "camera page opens with the camera token (HTTP " + r2 + ")"); ok = ok && r2 === 200;
+  const r3 = await get(ip, "/camera.html");
+  out(r3 === 401, "camera page without a token is refused (HTTP " + r3 + ")"); ok = ok && r3 === 401;
+  const hello = await wsHello(ip);
   out(hello === "status", "WebSocket hello with the camera token is accepted through the tunnel (" + hello + ")"); ok = ok && hello === "status";
   process.exit(ok ? 0 : 1);
 })();' || say "the check FAILED: the phone will not work through this tunnel (see above)"
