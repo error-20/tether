@@ -6,7 +6,7 @@
  *
  *   node tools/esp32-sim.js                      listen on UDP 4210, live status line
  *   node tools/esp32-sim.js --port 4211 --csv run.csv
- *   node tools/esp32-sim.js --selftest           synthetic stream + assertions (CI-able), exit code 0/1
+ *   node tools/esp32-sim.js --selftest           scripted stream + assertions (CI-able), exit code 0/1
  *   node tools/esp32-sim.js --steer-dc           emulate the STEER_DC (toy car) variant
  *
  * Constants are read from hardware/esp32-rc/config.h (so calibration there carries over); built-in defaults match it.
@@ -170,7 +170,7 @@ class EspCar {
     this.hazardLed = hz && (Math.floor(now / 250) % 2 === 0);
   }
   servoUs() { const c = this.c; return Math.round(c.SERVO_US_MIN + (c.SERVO_US_MAX - c.SERVO_US_MIN) * (this.servoDeg / 180)); }
-  // signed status (6.3); rssi/battery are not simulated (fixed placeholders). null when there is no key (cannot sign).
+  // signed status (6.3); rssi/battery are not simulated (fixed values). null when there is no key (cannot sign).
   statusPacket() { return this.key ? signS(this.key, `S ${this.lastSeq} -55 0 ${this.nonce}`) : null; }
 }
 
@@ -399,7 +399,7 @@ async function selftest(cfg) {
     const mk = () => new EspCar(cfg, TEST_KEY);
     const pk = (c, q, v) => signV(TEST_KEY, c.nonce, `V ${q} ${v} 0 0 OPERATOR`);
     const base = 111111111000;
-    // 13a. the audit's M2 repro: valid V 111..160 held back, link jammed for 2 s, then delivered
+    // 13a. delayed replay: valid V 111..160 held back, link jammed for 2 s, then delivered
     {
       const c = mk(); let t = 1000;
       for (let q = 100; q <= 110; q++, t += 20) c.parseV(pk(c, base + q, 3), t);

@@ -150,7 +150,7 @@ The camera sensor and capture pipeline delay before `t_cap` is not measured; it 
 
 Command uplink: `tether-link` writes `op_delay_ms + RTT/2` as an uplink sample to `/dev/tether/latency`.
 
-## 4. Protocol v4: authenticated link, car-side latency, regulatory fields (audit fixes, docs/AUDIT.md)
+## 4. Protocol v4: authenticated link, car-side latency, regulatory fields
 
 ### 4.1 HMAC on every UDP datagram (both directions, link and video)
 
@@ -241,7 +241,7 @@ Section 5 supersedes the HMAC framing of 4.1 for the link and video channels.
 
 `evq` counts every event it has to drop when full. As soon as space frees up, it records `EVENTS_DROPPED <n>`, so a gap in the evidence is itself recorded, never silent.
 
-## 6. Protocol v6: round-2 audit fixes
+## 6. Protocol v6: hardening
 
 ### 6.1 One id grammar
 
@@ -303,18 +303,18 @@ Replaces the single session token of 4.4: any holder of it could claim any role.
 
   Wrong or missing token: 401. The page match uses the normalised, lower-cased path, so `/OPERATOR.HTML`, `/./operator.html`, `/operator.html.` or `/operator.html::$DATA` do not get around it.
 - **Launcher.** `index.html` links every page, so it must hold all role tokens. It gets them from `/api/launcher`, which (like `/` itself) answers only (a) a request from a loopback address with a `localhost`/`127.0.0.1`/`[::1]` Host header and no `X-Forwarded-For`/`Forwarded` header (the laptop; the Host check stops DNS rebinding), or (b) the `admin` token. It returns `{operator, camera, mission}`, never the admin token. A phone or iPad that holds one role token therefore never learns the others. Do not put a reverse proxy in front of the station on the same machine: it would make every request look like loopback (`lan-proxy.js` on Windows connects from another address and is not affected).
-- **Pages.** Each page takes the token of its role from `?k=` and remembers it per role (`localStorage.tetherToken_<role>`); a link to a page of another role gets that role's token only if this browser already holds it. The station prints one URL per device (iPad: operator, phone: camera, TV: mission). `scripts/tether.sh urls`, `scripts/preflight.sh` and `station/lan-proxy.js` print the same. The tools read `station/.tokens` locally (`tools/role-tokens.js`; `--tokens-file`, `--token-<role>`): `autodrive` joins as operator + synthetic camera + mission.
+- **Pages.** Each page takes the token of its role from `?k=` and remembers it per role (`localStorage.tetherToken_<role>`); a link to a page of another role gets that role's token only if this browser already holds it. The station prints one URL per device (iPad: operator, phone: camera, TV: mission). `scripts/tether.sh urls`, `scripts/preflight.sh` and `station/lan-proxy.js` print the same. The tools read `station/.tokens` locally (`tools/role-tokens.js`; `--tokens-file`, `--token-<role>`): `autodrive` joins as operator + virtual camera + mission.
 - **Limits.** A leaked role token is good for that role until the station's tokens are rotated. Tokens in URLs end up in browser history. Plain HTTP (loopback) carries them unencrypted, LAN devices use HTTPS.
 
 ### 7.2 Camera sensor delay
 
 Glass-to-glass used to start when `camera.html` grabbed the frame; the time the sensor and the browser's capture pipeline needed before that was only the vehicle's 40 ms constant.
 
-- **Measurement (camera page).** Where the browser provides `HTMLVideoElement.requestVideoFrameCallback` metadata with `captureTime` (a `DOMHighResTimeStamp` on the `performance.now()` clock, the time the camera captured the frame; Chromium-based browsers for local cameras), the page computes `sensor_ms = performance.now() at grab − captureTime of the frame being drawn`. The value is used only if `captureTime` is a finite number at most 1 s before the callback time and the last callback is under 500 ms old. `presentationTime` and `mediaTime` are deliberately not used: the first is when the browser handed the frame to the compositor (after capture), the second is on the media timeline, not the performance clock. Where `captureTime` is absent (Safari, Firefox, canvas/synthetic sources) nothing is sent.
+- **Measurement (camera page).** Where the browser provides `HTMLVideoElement.requestVideoFrameCallback` metadata with `captureTime` (a `DOMHighResTimeStamp` on the `performance.now()` clock, the time the camera captured the frame; Chromium-based browsers for local cameras), the page computes `sensor_ms = performance.now() at grab − captureTime of the frame being drawn`. The value is used only if `captureTime` is a finite number at most 1 s before the callback time and the last callback is under 500 ms old. `presentationTime` and `mediaTime` are deliberately not used: the first is when the browser handed the frame to the compositor (after capture), the second is on the media timeline, not the performance clock. Where `captureTime` is absent (Safari, Firefox, canvas/virtual sources) nothing is sent.
 - **Frame header.** The JSON header of 5.3 gains an optional `"sensor_ms"` (number, ms, one decimal). Absent means unknown. An old station ignores it, an old camera page does not send it.
 - **Station.** For each camera frame the station keeps `sensor_ms` if it is a finite number, clamped to 0..500 ms, by frame number (last 256 frames per camera). When the controlling operator's `g2g` message arrives for `(cam, frame)`, the station forwards `G2G <frame> <g2g + sensor_ms> <cam> <tv>`: the value is only ever increased (never negative, final value still capped at 60 000), and anything missing, non-numeric, negative or not finite adds nothing. `counters.g2g_sensor` counts the frames where it added something. The vehicle's 40 ms capture constant stays as margin (no vehicle change); where the browser reports a real delay the car now sees g2g + measured + 40 ms, which is conservative.
 - **Visibility.** `status.cameras[].sensor_ms` (smoothed over recent frames, `null` when the browser does not expose it or no frame carried it for 3 s), `status.cam = {id, sensor_ms}` (the first camera with a value) in the WebSocket status and `/api/status`, and a "sensor delay" row on the camera page. `/api/status` `tel` also carries `op` (the controlling operator id).
-- **Synthetic cameras** (`camera.html` synthetic mode, `tools/autodrive.js`, `tools/impairment-matrix.js`) send no `sensor_ms` and behave exactly as before.
+- **Virtual cameras** (`camera.html` virtual mode, `tools/autodrive.js`, `tools/impairment-matrix.js`) send no `sensor_ms` and behave exactly as before.
 
 ## 8. Certificate revocation
 

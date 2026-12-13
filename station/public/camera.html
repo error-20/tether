@@ -45,14 +45,14 @@ h1{margin:0;font-size:1.05rem;letter-spacing:.2em}
 </div>
 <div id="ctl">
   <button class="btn" id="bFlip">Flip camera</button>
-  <button class="btn" id="bSynth">Synthetic camera: OFF</button>
+  <button class="btn" id="bSynth">Virtual camera: OFF</button>
   <button class="btn" id="bPause">Pause</button>
   <button class="btn" id="bPerc" title="Object detection on this phone's frames (TensorFlow.js + COCO-SSD, loaded from a CDN on first use)">Perception: OFF</button>
   <button class="btn" id="bShadow" title="This phone rides in a real car driven by a human; Tether only watches and never actuates">Shadow mode (real car): OFF</button>
 </div>
 <div id="msg"></div>
 <div id="start"><h2>CAMERA</h2><p>This device becomes the vehicle's eye. It streams timestamped JPEG frames to the operator. Needs HTTPS (accept the certificate) and camera permission.</p>
-  <button class="btn primary" id="go">Start streaming</button><button class="btn" id="goSynth">Use synthetic camera (laptop)</button></div>
+  <button class="btn primary" id="go">Start streaming</button><button class="btn" id="goSynth">Use virtual camera (laptop)</button></div>
 <script src="common.js"></script>
 <script src="perception.js"></script>
 <script>
@@ -62,12 +62,12 @@ const CAM_ID = (T.q.get('id') || 'phone1').replace(/[^A-Za-z0-9_-]/g, '').slice(
 $('cid').textContent = CAM_ID;
 const W = 640, H = 360, FPS = +(T.q.get('fps') || 20), QUALITY = +(T.q.get('q') || 0.6);
 const video = $('preview'), cv = $('cv'), cctx = cv.getContext('2d'), syn = $('synth'), sctx = syn.getContext('2d');
-let stream = null, facing = 'environment', synthetic = false, paused = false, frameNo = 0, skipped = 0, sentBytes = 0, sentFrames = 0, started = false, encoding = false;
+let stream = null, facing = 'environment', virtual = false, paused = false, frameNo = 0, skipped = 0, sentBytes = 0, sentFrames = 0, started = false, encoding = false;
 let tel = null, map = null;
 // Sensor delay (docs/PROTOCOL.md 7.2): requestVideoFrameCallback metadata.captureTime is a DOMHighResTimeStamp on the performance.now()
 // clock (the time the camera captured the frame) where the browser provides it (Chrome/Edge, local camera). presentationTime is NOT used:
 // it is the time of submission to the compositor, after capture; mediaTime is on the media timeline, not this clock. Safari (no captureTime)
-// and the synthetic camera send nothing and behave exactly as before. A value is used only if it is plausible (0..SENSOR_MAX ms before now).
+// and the virtual camera send nothing and behave exactly as before. A value is used only if it is plausible (0..SENSOR_MAX ms before now).
 const SENSOR_MAX = 500;
 let lastCap = null, sensorMs = null, sensorAt = 0;
 function armVfc() {
@@ -89,30 +89,30 @@ async function startCam() {
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = null;
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    showMsg('Camera API unavailable. Open this page over <b>https://</b> (accept the certificate) or use the synthetic camera.'); return false;
+    showMsg('Camera API unavailable. Open this page over <b>https://</b> (accept the certificate) or use the virtual camera.'); return false;
   }
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
     video.srcObject = stream; await video.play().catch(() => { }); showMsg('');
     return true;
-  } catch (e) { showMsg('Camera error: ' + e.name + '. Allow camera access, or use the synthetic camera.'); return false; }
+  } catch (e) { showMsg('Camera error: ' + e.name + '. Allow camera access, or use the virtual camera.'); return false; }
 }
-function setSynthetic(on) {
-  synthetic = on; $('bSynth').textContent = 'Synthetic camera: ' + (on ? 'ON' : 'OFF'); $('bSynth').classList.toggle('on', on);
-  syn.style.display = on ? 'block' : 'none'; video.style.display = on ? 'none' : 'block'; $('sSrc').textContent = on ? 'synthetic (TEL+MAP)' : 'camera ' + facing;
+function setVirtual(on) {
+  virtual = on; $('bSynth').textContent = 'Virtual camera: ' + (on ? 'ON' : 'OFF'); $('bSynth').classList.toggle('on', on);
+  syn.style.display = on ? 'block' : 'none'; video.style.display = on ? 'none' : 'block'; $('sSrc').textContent = on ? 'virtual (TEL+MAP)' : 'camera ' + facing;
   if (on && stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
 }
-async function begin(syntheticMode) {
+async function begin(virtualMode) {
   $('start').style.display = 'none'; T.wakeLock();
-  if (syntheticMode) setSynthetic(true);
-  else { const ok = await startCam(); if (!ok) setSynthetic(true); else setSynthetic(false); }
+  if (virtualMode) setVirtual(true);
+  else { const ok = await startCam(); if (!ok) setVirtual(true); else setVirtual(false); }
   if (!started) { started = true; capture(); }
   if (T.q.get('perc') === '1' && !percOn) setPerception(true);
   if (T.q.get('shadow') === '1' && !shadowOn) setShadow(true);
 }
 $('go').onclick = () => begin(false); $('goSynth').onclick = () => begin(true);
-$('bFlip').onclick = async () => { facing = facing === 'environment' ? 'user' : 'environment'; if (!synthetic) { await startCam(); $('sSrc').textContent = 'camera ' + facing; } };
-$('bSynth').onclick = async () => { if (synthetic) { const ok = await startCam(); setSynthetic(!ok); } else setSynthetic(true); };
+$('bFlip').onclick = async () => { facing = facing === 'environment' ? 'user' : 'environment'; if (!virtual) { await startCam(); $('sSrc').textContent = 'camera ' + facing; } };
+$('bSynth').onclick = async () => { if (virtual) { const ok = await startCam(); setVirtual(!ok); } else setVirtual(true); };
 $('bPause').onclick = () => { paused = !paused; $('bPause').textContent = paused ? 'Resume' : 'Pause'; $('bPause').classList.toggle('on', paused); };
 
 // capture loop: fixed-rate timer, encode at most one frame at a time, skip on backpressure
@@ -123,8 +123,8 @@ function capture() {
     setTimeout(tick, Math.max(0, next - performance.now()));
     if (paused || !conn.open) return;
     if (encoding || conn.buffered() > 200 * 1024) { skipped++; return; }
-    if (synthetic) {
-      T.drawSynthetic(sctx, W, H, tel, map, { watermark: 'SYNTHETIC CAMERA ' + CAM_ID });
+    if (virtual) {
+      T.drawVirtual(sctx, W, H, tel, map, { watermark: 'VIRTUAL CAMERA ' + CAM_ID });
       cctx.drawImage(syn, 0, 0, W, H);
     } else {
       if (!stream || video.readyState < 2 || !video.videoWidth) return;
@@ -134,7 +134,7 @@ function capture() {
     const tcap = Math.round(conn.now()), fr = ++frameNo; encoding = true;
     // capture -> grab delay of the frame just drawn (camera only; null when the browser does not expose captureTime)
     let sens = null; const gnow = performance.now();
-    if (!synthetic && lastCap && gnow - lastCap.at < SENSOR_MAX) sens = Math.min(SENSOR_MAX, Math.max(0, Math.round((gnow - lastCap.t) * 10) / 10));
+    if (!virtual && lastCap && gnow - lastCap.at < SENSOR_MAX) sens = Math.min(SENSOR_MAX, Math.max(0, Math.round((gnow - lastCap.t) * 10) / 10));
     if (sens != null) { sensorMs = sens; sensorAt = gnow; }
     cv.toBlob(b => {
       encoding = false;
@@ -155,7 +155,7 @@ setInterval(() => {
   const n = performance.now(), dt = (n - lastS) / 1000; lastS = n;
   $('sFps').textContent = (sentFrames / dt).toFixed(1); $('sKbps').textContent = Math.round(sentBytes * 8 / 1000 / dt) + ' kbps';
   sentFrames = 0; sentBytes = 0;
-  $('sSens').textContent = sensorMs != null && n - sensorAt < 3000 ? sensorMs.toFixed(0) + ' ms' : (synthetic ? 'n/a (synthetic)' : 'n/a (browser)');
+  $('sSens').textContent = sensorMs != null && n - sensorAt < 3000 ? sensorMs.toFixed(0) + ' ms' : (virtual ? 'n/a (virtual)' : 'n/a (browser)');
   $('sFrame').textContent = frameNo; $('sSkip').textContent = skipped;
   $('sOff').textContent = conn.synced ? conn.skew().toFixed(0) + ' ms' : 'syncing'; $('sRtt').textContent = conn.rtt == null ? '--' : conn.rtt.toFixed(0) + ' ms';
 }, 1000);
@@ -204,9 +204,9 @@ async function percLoop() {
 function sizeOv() { if (ov.width !== innerWidth || ov.height !== innerHeight) { ov.width = innerWidth; ov.height = innerHeight; } }
 function clearOv() { sizeOv(); octx.clearRect(0, 0, ov.width, ov.height); }
 async function percOnce() {
-  const src = synthetic ? cv : video;
-  if (!synthetic && (!stream || video.readyState < 2 || !video.videoWidth)) { clearOv(); return; }   // no picture, no result
-  const W = synthetic ? cv.width : video.videoWidth, H = synthetic ? cv.height : video.videoHeight;
+  const src = virtual ? cv : video;
+  if (!virtual && (!stream || video.readyState < 2 || !video.videoWidth)) { clearOv(); return; }   // no picture, no result
+  const W = virtual ? cv.width : video.videoWidth, H = virtual ? cv.height : video.videoHeight;
   // capture has priority: do not start GPU work while a JPEG is being encoded (up to 150 ms of waiting)
   for (let i = 0; i < 30 && encoding; i++) await new Promise(r => setTimeout(r, 5));
   let preds;
@@ -226,8 +226,8 @@ async function percOnce() {
 }
 function drawOv(preds, hit, W, H, o) {
   sizeOv(); const cw = ov.width, ch = ov.height; octx.clearRect(0, 0, cw, ch);
-  // the preview is object-fit: cover (camera) or stretched (synthetic canvas); map video pixels to screen pixels the same way
-  const sx = synthetic ? cw / W : Math.max(cw / W, ch / H), sy = synthetic ? ch / H : sx, ox = synthetic ? 0 : (cw - W * sx) / 2, oy = synthetic ? 0 : (ch - H * sy) / 2;
+  // the preview is object-fit: cover (camera) or stretched (virtual canvas); map video pixels to screen pixels the same way
+  const sx = virtual ? cw / W : Math.max(cw / W, ch / H), sy = virtual ? ch / H : sx, ox = virtual ? 0 : (cw - W * sx) / 2, oy = virtual ? 0 : (ch - H * sy) / 2;
   const X = x => ox + x * sx, Y = y => oy + y * sy;
   octx.setLineDash([8, 6]); octx.strokeStyle = 'rgba(255,255,255,.5)'; octx.lineWidth = 1.5;
   for (const f of [0.5 - o.corridor / 2, 0.5 + o.corridor / 2]) { octx.beginPath(); octx.moveTo(X(W * f), 0); octx.lineTo(X(W * f), ch); octx.stroke(); }

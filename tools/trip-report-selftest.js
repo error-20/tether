@@ -2,7 +2,7 @@
 'use strict';
 /*
  * Self-test of the keyed recorder-chain verification in tools/trip-report.js (docs/PROTOCOL.md 4.6) and of the
- * link HMAC interop vector (docs/PROTOCOL.md 4.1; the same vector is asserted by qnx/tests/fake_station.py's docstring).
+ * link HMAC interop vector (docs/PROTOCOL.md 4.1; the same vector is asserted by qnx/tests/station_harness.py's docstring).
  *   node tools/trip-report-selftest.js      exit 0 = all checks passed
  */
 const crypto = require('crypto');

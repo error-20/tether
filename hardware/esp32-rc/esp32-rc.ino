@@ -14,7 +14,7 @@
  *   - no valid V packet for FAILSAFE_MS (250 ms): motor off + active brake, steering centred, hazards on. Unconditional.
  *   - a V packet counts only with the CURRENT nonce, a valid MAC, seq > last accepted seq AND fresh: it must keep pace
  *     with the car's own clock (seq >= last_seq + (now - last_ms)/20 - 15), so a packet held back by a jam and delivered
- *     later (6.3 / audit M2) is dropped and the failsafe keeps running.
+ *     later (6.3) is dropped and the failsafe keeps running.
  *   - the reply address (where S goes) is updated only by packets whose MAC verifies (current nonce, or the bootstrap
  *     nonce 00000000) and whose seq is new; an unauthenticated sender cannot redirect the status stream.
  *   - the vehicle's seq must be monotonic across restarts of the vehicle (wall clock: no sequence reset window).
@@ -349,7 +349,7 @@ void setup() {
   Serial.begin(SERIAL_BAUD);
   safeOutputsEarly();
   keyOk = loadKey();
-  strcpy(nonce, BOOT_NONCE);                // placeholder until Wi-Fi is up; UDP is not open yet
+  strcpy(nonce, BOOT_NONCE);                // initial value until Wi-Fi is up; UDP is not open yet
   pwmAttach(PIN_MOT_PWM, CH_MOT, MOT_FREQ, MOT_BITS);
   motorWrite(true, 0);
 #ifdef STEER_DC
@@ -381,7 +381,7 @@ void setup() {
   } else {
     Serial.println("\nWi-Fi failed; failsafe stays active (brake + hazards). Reboot to retry.");
   }
-  drawNonce();                              // after Wi-Fi is up: esp_random() is then fully seeded, micros() is jittered by the join
+  drawNonce();                              // after Wi-Fi is up: esp_random() is then at full entropy, micros() is jittered by the join
   Serial.printf("nonce %s\n", nonce);
   udp.begin(UDP_PORT);
   lastLoopUs = micros(); winStartMs = millis();

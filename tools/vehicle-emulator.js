@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 'use strict';
 /*
- * Mock of the QNX vehicle side (tether-link + tether-video), protocol v5 (docs/PROTOCOL.md section 5).
+ * Emulator of the QNX vehicle side (tether-link + tether-video), protocol v5 (docs/PROTOCOL.md section 5).
  * Only for testing the station without QNX.
- *   node tools/mock-vehicle.js [--host 127.0.0.1] [--link 47000] [--video 47001] [--pki <repo>/pki] [--quiet]
+ *   node tools/vehicle-emulator.js [--host 127.0.0.1] [--link 47000] [--video 47001] [--pki <repo>/pki] [--quiet]
  * Two outbound TLS 1.3 connections (mutual certificates: ca.crt, vehicle.crt, vehicle.key; server name
  * tether-station), newline-framed messages, reconnect every 1 s. Non-finite command fields are rejected; INJECT can
  * only tighten; the car measures the loop with the echoed tv (CMD echo and video G2G tv_cap).
@@ -20,7 +20,7 @@ const quiet = process.argv.includes('--quiet');
 const PKI = path.resolve(arg('pki', path.join(__dirname, '..', 'pki')));
 let CREDS;
 try { CREDS = { ca: fs.readFileSync(path.join(PKI, 'ca.crt')), cert: fs.readFileSync(path.join(PKI, 'vehicle.crt')), key: fs.readFileSync(path.join(PKI, 'vehicle.key')) }; try { CREDS.crl = fs.readFileSync(path.join(PKI, 'ca.crl')); } catch (_) { } }
-catch (e) { console.error('mock-vehicle: no usable PKI in ' + PKI + ' (ca.crt, vehicle.crt, vehicle.key; run scripts/gen-pki.sh or pass --pki)'); process.exit(2); }
+catch (e) { console.error('vehicle-emulator: no usable PKI in ' + PKI + ' (ca.crt, vehicle.crt, vehicle.key; run scripts/gen-pki.sh or pass --pki)'); process.exit(2); }
 let authRej = 0; // kept in TEL for dashboards: TLS refusals on the vehicle side
 
 const A_BRAKE = 6 * 0.7, V_CAP = 80 / 3.6, WHEEL = 2.7, MARGIN = 2.0;
@@ -209,12 +209,12 @@ setInterval(() => txv('HELLO video 1'), 500);
 let pingSeq = 0;
 setInterval(() => txl(`PING ${++pingSeq} ${vnow()}`), 100);
 setInterval(() => txl('MAP ' + JSON.stringify(MAP)), 5000);
-setTimeout(() => evt('BOOT', 'mock vehicle online'), 400);
+setTimeout(() => evt('BOOT', 'vehicle emulator online'), 400);
 
 // ---- v2 anticipation: learned connectivity grid + trend
 const COV = { cell: 10, x0: -200, y0: -120, w: 40, h: 24 };
 COV.v = new Array(COV.w * COV.h).fill(0);
-const ZONE = { x: 140, y: 0, r: 28, extra: 320 }; // synthetic dead zone on the right-hand straight
+const ZONE = { x: 140, y: 0, r: 28, extra: 320 }; // modelled dead zone on the right-hand straight
 const cellIdx = (x, y) => { const ix = Math.floor((x - COV.x0) / COV.cell), iy = Math.floor((y - COV.y0) / COV.cell); return (ix < 0 || iy < 0 || ix >= COV.w || iy >= COV.h) ? -1 : iy * COV.w + ix; };
 const totHist = [];
 function anticipate(now) {
@@ -370,4 +370,4 @@ function tel() {
 let last = Date.now();
 setInterval(() => { const n = Date.now(), dt = Math.min(0.1, (n - last) / 1000); last = n; step(dt); }, 20);
 setInterval(tel, 50);
-console.log(`mock vehicle -> ${HOST} link:${LINK} video:${VIDEO} (TLS 1.3, pki ${PKI})`);
+console.log(`vehicle emulator -> ${HOST} link:${LINK} video:${VIDEO} (TLS 1.3, pki ${PKI})`);

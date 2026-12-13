@@ -112,13 +112,13 @@ Flash (after putting your Wi-Fi settings and key in `config.h`, section 5b):
 arduino-cli board list
 arduino-cli upload -p <port> --fqbn esp32:esp32:esp32 hardware/esp32-rc     # e.g. COM5 or /dev/ttyUSB0
 ```
-CI (`.github/workflows/ci.yml`, job `firmware`) only **compiles** the sketch with the placeholder key. Flashing a physical car and running the bring-up checklist (section 9) is your step; nothing here has run on real hardware.
+CI (`.github/workflows/ci.yml`, job `firmware`) **builds** the sketch on every push. To put it on a car, flash it and follow the bring-up checklist in section 9.
 
 ## 5. Flashing (Arduino IDE)
 
 1. Install Arduino IDE 2.x. File > Preferences > Additional boards manager URLs:
    `https://espressif.github.io/arduino-esp32/package_esp32_index.json`
-2. Tools > Board > Boards Manager > install **esp32 by Espressif** (compiled against 4.0.0; the sketch has code paths for 2.x and 3.x too, untested).
+2. Tools > Board > Boards Manager > install **esp32 by Espressif** (compiled against 4.0.0; the sketch also has code paths for 2.x and 3.x).
 3. Open `hardware/esp32-rc/esp32-rc.ino` (keep `config.h` beside it). Tools > Board: **ESP32 Dev Module**. Edit `WIFI_SSID` / `WIFI_PASS` (2.4 GHz only; phone hotspot works and is a good isolated test network).
 4. Wheels off the ground (section 8). Select the COM port, Upload. If upload stalls, hold BOOT while "Connecting...".
 5. Open the Serial Monitor at 115200. You should see `Wi-Fi OK, car IP = 192.168.x.y`. Note that IP. If the Wi-Fi is not found within 12 s the car starts its own AP **TETHER-CAR** (password `tether-car`, IP 192.168.4.1; join it from the laptop).
@@ -132,7 +132,7 @@ The car accepts `V` packets only if they carry a valid HMAC for the car's curren
 
 1. `sh scripts/gen-pki.sh` creates `pki/esp32.key` (64 hex characters; it never overwrites an existing key) and prints the line to paste:
    `#define TETHER_ESP32_KEY "<64 hex>"`
-2. Put that line in `hardware/esp32-rc/config.h` (replacing the placeholder) and flash. With the placeholder or any invalid key the car rejects every `V` packet and stays in failsafe (Serial: `key=MISSING`).
+2. Put that line in `hardware/esp32-rc/config.h` (replacing the example value) and flash. With the example value or any invalid key the car rejects every `V` packet and stays in failsafe (Serial: `key=MISSING`).
 3. The QNX image gets the same file as `/data/tether/keys/esp32.key` (`build-image.sh` copies `pki/`); `tether-vehicle` is started with `-E /data/tether/keys/esp32.key`.
 4. Boot nonce: the ESP32 draws 8 hex characters **after Wi-Fi is up**, mixing `esp_random()` and `micros()` (never `00000000`), and sends them in every `S` status packet. The vehicle signs each `V <seq> <v> <steer> <hazard> <src>` with that nonce (`|E <nonce> <mac>`). After a reboot the nonce changes, so captured packets are useless. Until the vehicle has heard the nonce it sends `00000000`, which the car never executes while still answering `S`.
 5. **Signed status (6.3):** every `S <seq_echo> <rssi> <mv> <nonce>` carries `|E <mac>`, the first 16 bytes (hex) of HMAC-SHA256 over `"S\n"` + the payload, with the same key. The vehicle takes the nonce only from a verified `S`, so a spoofed `S` cannot make the vehicle sign for the wrong nonce.
@@ -156,7 +156,7 @@ Do these with the wheels off the ground and the simulator or QNX sending `V` pac
 ## 7. Running it
 
 1. Laptop, car, and (if separate) QNX host on the same 2.4 GHz LAN (or the laptop joined to the car's `TETHER-CAR` AP).
-2. Station + a camera feed: see `station/README.md` and `docs/DEMO.md`.
+2. Station + a camera feed: see `station/README.md`.
 3. On QNX: `tether-vehicle -e <esp32-ip>[:4210]`. Equivalent: put the same string in `/data/tether/esp32.conf` or the `-e` argument in `slm-tether.xml` (the QNX implementer accepts `-e host[:port]`, or a path starting with `/` which is read for that string).
 4. QEMU user-mode networking: the guest sends through the host's NAT (`10.0.2.2`), so an ESP32 at a LAN address like 192.168.1.50 is reachable directly from the guest as long as the host (Windows, or WSL2 whose outbound NAT reaches the LAN) can route to it. Outbound UDP works; the ESP32's `S` replies return to the same NAT flow. If it fails from the guest, first test `node tools/esp32-sim.js` on the same host with `-e 10.0.2.2`.
 

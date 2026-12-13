@@ -13,7 +13,7 @@
 
 // ---------------------------------------------------------------- authentication (docs/PROTOCOL.md 5.2)
 // 64 hex characters = the first line of pki/esp32.key. scripts/gen-pki.sh prints this define ready to paste.
-// The QNX vehicle must hold the same key (-E /data/tether/keys/esp32.key). With the placeholder below (or any
+// The QNX vehicle must hold the same key (-E /data/tether/keys/esp32.key). With the example value below (or any
 // invalid key) the car rejects every V packet and stays in failsafe: it will not move.
 #define TETHER_ESP32_KEY "REPLACE_WITH_64_HEX_FROM_scripts_gen-pki.sh"
 

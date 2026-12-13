@@ -52,8 +52,8 @@ int lat_report(int h, int path, double ms)
 {
     if (path < 0 || path > 4 || !isfinite(ms)) return -1;
     tmsg_lat_report_t m = { { TMSG_LAT_REPORT, 0 }, (uint8_t)path, (float)ms };
-    int dummy;
-    return tipc_send(h, &m, sizeof(m), &dummy, sizeof(dummy));
+    int unused;
+    return tipc_send(h, &m, sizeof(m), &unused, sizeof(unused));
 }
 
 int lat_get(int h, tether_latency_t *out)

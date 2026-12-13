@@ -196,11 +196,11 @@ static void handle(int fd, char *line)
         char id[64] = "";
         int got = sscanf(line + 4, "%u %lf %lf %lf %lf %63s %llu", &seq, &m.cmd.throttle, &m.cmd.brake,
                          &m.cmd.steer, &m.op_delay_ms, id, &echo);
-        /* round-2 audit H3: an id longer than 15 characters is rejected, never
+        /* an id longer than 15 characters is rejected, never
          * truncated (truncation let a different station id act as controller) */
         if (got >= 6 && valid_id(id)) snprintf(m.station, sizeof(m.station), "%s", id);
         else m.station[0] = 0;
-        /* Every field must be finite and in range (audit: "nan" passed %lf and
+        /* Every field must be finite and in range ("nan" would pass %lf and
          * disabled the limiter). A bad command is dropped, never forwarded. */
         if (got < 6 || !valid_id(m.station) ||
             !isfinite(m.cmd.throttle) || m.cmd.throttle < 0.0 || m.cmd.throttle > 1.0 ||
@@ -212,7 +212,7 @@ static void handle(int fd, char *line)
         }
         m.seq = seq;
         if (env_call(&m, sizeof(m), &st) != 0) return;
-        /* round-2 audit M1: a non-controlling station must not dilute the
+        /* a non-controlling station must not dilute the
          * controller's latency windows */
         if (st.armed && strcmp(st.op, m.station) != 0) return;
         if (g_lat < 0) g_lat = lat_open(1);

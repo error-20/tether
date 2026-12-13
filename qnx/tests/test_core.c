@@ -385,17 +385,17 @@ static void test_hash_chain(void)
     int n = tether_chain_verify_file(log, key, head, &bad, err, sizeof(err));
     CHECK(n == 5 && bad == 0, "intact keyed chain + head verifies (%d, %s)", n, err);
 
-    /* audit claim 4a: truncation was accepted. Now the head says 5. */
+    /* truncation: the head says 5. */
     write_chain(log, key, 3, last);
     n = tether_chain_verify_file(log, key, head, &bad, err, sizeof(err));
     CHECK(bad != 0, "truncated log detected (%s)", err);
 
-    /* audit claim 4b: an empty log verified OK */
+    /* an empty log must not verify */
     FILE *f = fopen(log, "w"); fclose(f);
     n = tether_chain_verify_file(log, key, head, &bad, err, sizeof(err));
     CHECK(bad != 0, "emptied log detected (%s)", err);
 
-    /* audit claim 4c: a fully re-hashed forgery verified OK. Without the key the
+    /* a fully re-hashed forgery must not verify. Without the key the
      * forger can only produce plain SHA-256 or a different key's chain. */
     char fl[65];
     write_chain(log, NULL, 5, fl);             /* forger recomputes with plain SHA-256 */
@@ -416,7 +416,7 @@ static void test_hash_chain(void)
     n = tether_chain_verify_file(log, key, head, &bad, err, sizeof(err));
     CHECK(bad == 3 && n == 2, "edited line detected at line %d (%s)", bad, err);
 
-    /* audit: trailing junk after a NUL byte verified OK */
+    /* trailing junk after a NUL byte must not verify */
     write_chain(log, key, 5, last);
     f = fopen(log, "a"); fwrite("6|1|X|y\0junk\n", 1, 13, f); fclose(f);
     n = tether_chain_verify_file(log, key, head, &bad, err, sizeof(err));
@@ -430,8 +430,8 @@ static void test_hash_chain(void)
     unlink(log);
 }
 
-/* ---- audit claim 1 and new NaN findings (docs/AUDIT.md) ---- */
-static void test_audit_nonfinite(void)
+/* ---- non-finite inputs at every boundary ---- */
+static void test_nonfinite_inputs(void)
 {
     tether_profile_t p; tether_world_t w; tether_vstate_t s; tether_env_out_t e; tether_actuate_t a;
     tether_profile_default(&p); tether_world_default(&w);
@@ -490,14 +490,14 @@ static void test_regulatory(void)
     CHECK(tether_regulatory_vmax(cap, NAN) == 0.0 && tether_regulatory_vmax(cap, -5) == 0.0, "non-finite sum -> 0");
 }
 
-/* ---- audit: turning into the geofence breached it (straight ray only) ---- */
+/* ---- geofence while turning ---- */
 static void test_geofence_turning(void)
 {
     tether_profile_t p; tether_world_t w; tether_vstate_t s; tether_env_out_t e; tether_actuate_t a;
     tether_profile_default(&p); tether_world_default(&w);
     w.n_obs = 0;
     tether_vehicle_init(&s, &w);
-    /* The audit's case: driving PARALLEL to the y=105 edge, 5 m from it, at
+    /* Driving PARALLEL to the y=105 edge, 5 m from it, at
      * 15 m/s, then full left steer + full throttle. The straight ray never sees
      * the edge; the car must still stop inside. (A start heading straight at the
      * edge from 12 m at 15 m/s would be physically impossible to stop.) */
@@ -529,7 +529,7 @@ int main(void)
     test_latency_window();
     test_anticipation();
     test_hash_chain();
-    test_audit_nonfinite();
+    test_nonfinite_inputs();
     test_regulatory();
     test_geofence_turning();
     printf("%d passed, %d failed\n", g_pass, g_fail);
