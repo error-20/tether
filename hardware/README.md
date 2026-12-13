@@ -8,7 +8,7 @@ operator -> station -> QNX tether-vehicle --V packets (UDP 4210, 50 Hz)--> ESP32
 phone on the car --camera frames--> station --> operator <----------------+
 ```
 
-**Status: NOT TESTED ON HARDWARE.** Everything here was written without a board. What *was* verified: `tools/esp32-sim.js --selftest` (a 1:1 JS port of the firmware logic, 41 checks incl. the 250 ms failsafe, the HMAC/nonce/replay rejection, the freshness window against delayed replay after a jam, signed `S` packets and the reply-address rule) and the `road.html` page. The `.ino` was only reviewed by hand, not compiled. Expect to fix a typo or a pin on first compile; the bring-up checklist below is designed to find such problems safely.
+**Status: NOT TESTED ON HARDWARE.** Everything here was written without a board. What *was* verified: `tools/esp32-sim.js --selftest` (a 1:1 JS port of the firmware logic, 41 checks incl. the 250 ms failsafe, the HMAC/nonce/replay rejection, the freshness window against delayed replay after a jam, signed `S` packets and the reply-address rule) and the `road.html` page. The sketch **compiles cleanly** (no warnings, `--warnings all`) in CI (job `firmware`, section 4b), but its HMAC/PSA path, Wi-Fi and motor outputs have never run on a board; the bring-up checklist below is designed to find such problems safely.
 
 Files: `esp32-rc/esp32-rc.ino` (sketch), `esp32-rc/config.h` (all settings), `../tools/esp32-sim.js` (twin), `../station/public/road.html` (TV road view).
 
@@ -94,11 +94,31 @@ L298N drops about 2 V, so a 2S pack gives the motor only about 5.4 V; fine for t
 GPIO34 is input-only ADC1 and is safe with Wi-Fi on. Set `PIN_BATT -1` to skip it.
 GPIO12/GPIO0/GPIO2 are boot-strapping pins: keep the driver inputs off them (the defaults do; the onboard LED on GPIO2 is fine).
 
+## 4b. Build (command line, compiled in CI)
+
+Compiled with `arduino-cli` 1.6.0 and the Espressif **esp32 core 4.0.0** (mbedTLS 4: the HMAC uses the PSA API; the sketch also keeps the `mbedtls_md_hmac` path for core 2.x/3.x, which was **not** compiled here). Only core libraries are used (`WiFi`, `WiFiUdp`, mbedTLS), so no `arduino-cli lib install` is needed.
+
+```
+arduino-cli config init
+arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+arduino-cli core update-index
+arduino-cli core install esp32:esp32@4.0.0        # large download (several GB of toolchains)
+arduino-cli compile --fqbn esp32:esp32:esp32 --warnings all hardware/esp32-rc
+```
+Result: 990079 bytes of flash (75 % of 1310720), 50724 bytes of RAM (15 %), 0 warnings. The `STEER_DC` variant (uncommented in `config.h`) also compiles with 0 warnings.
+
+Flash (after putting your Wi-Fi settings and key in `config.h`, section 5b):
+```
+arduino-cli board list
+arduino-cli upload -p <port> --fqbn esp32:esp32:esp32 hardware/esp32-rc     # e.g. COM5 or /dev/ttyUSB0
+```
+CI (`.github/workflows/ci.yml`, job `firmware`) only **compiles** the sketch with the placeholder key. Flashing a physical car and running the bring-up checklist (section 9) is your step; nothing here has run on real hardware.
+
 ## 5. Flashing (Arduino IDE)
 
 1. Install Arduino IDE 2.x. File > Preferences > Additional boards manager URLs:
    `https://espressif.github.io/arduino-esp32/package_esp32_index.json`
-2. Tools > Board > Boards Manager > install **esp32 by Espressif** (2.0.x or 3.x both supported by the sketch).
+2. Tools > Board > Boards Manager > install **esp32 by Espressif** (compiled against 4.0.0; the sketch has code paths for 2.x and 3.x too, untested).
 3. Open `hardware/esp32-rc/esp32-rc.ino` (keep `config.h` beside it). Tools > Board: **ESP32 Dev Module**. Edit `WIFI_SSID` / `WIFI_PASS` (2.4 GHz only; phone hotspot works and is a good isolated test network).
 4. Wheels off the ground (section 8). Select the COM port, Upload. If upload stalls, hold BOOT while "Connecting...".
 5. Open the Serial Monitor at 115200. You should see `Wi-Fi OK, car IP = 192.168.x.y`. Note that IP. If the Wi-Fi is not found within 12 s the car starts its own AP **TETHER-CAR** (password `tether-car`, IP 192.168.4.1; join it from the laptop).

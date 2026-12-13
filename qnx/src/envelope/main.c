@@ -61,6 +61,12 @@ static double station_age_ms(const char *id, uint64_t now)
     return (now - s->t_ns) / 1e6;
 }
 
+/* Perception cross-check and shadow mode inputs (docs/PROTOCOL.md 9) */
+#define PERC_FRESH_NS   700000000ull
+#define SHADOW_FRESH_NS 3000000000ull
+static struct { double d; char label[16]; uint64_t t_ns; } g_perc;
+static struct { double v, lat, lon; uint64_t t_ns; } g_gps;
+
 static double lat_total_ms(void)
 {
     return S.lat.total_ms + P.t_camera_ms + P.t_actuation_ms;
@@ -164,6 +170,55 @@ static void tick(void)
     S.lat_sum_ms = tl;
     S.v_adapt = tether_regulatory_vmax(P.v_cap, tl);
     if (S.v_adapt < S.env.v_max) S.env.v_max = S.v_adapt;
+
+    /* 4a. perception cross-check: a fresh detection bounds the free distance.
+     * It can only tighten; when it is stale or absent nothing changes. */
+    {
+        static uint64_t last_log;
+        bool fresh = g_perc.t_ns && now - g_perc.t_ns < PERC_FRESH_NS;
+        bool tight = fresh && tether_envelope_perception(&P, &S.env, g_perc.d);
+        if (tight && !S.perc_tight && now - last_log > 3000000000ull) {
+            evq_post("PERCEPTION_TIGHTEN", "camera sees %s at %.1f m: free distance %.1f m, v_max %.1f km/h",
+                     g_perc.label, g_perc.d, S.env.d_free, S.env.v_max * 3.6);
+            last_log = now;
+        }
+        S.perc_on = fresh; S.perc_tight = tight;
+        S.perc_d = fresh ? g_perc.d : -1.0;
+        snprintf(S.perc_label, sizeof(S.perc_label), "%s", fresh ? g_perc.label : "");
+    }
+
+    /* 4b. shadow mode: a real car, driven by a human, reports its GPS speed.
+     * Tether computes what it would permit and logs what it would have done.
+     * Nothing here reaches an actuator. */
+    {
+        static uint64_t last_evt;
+        bool on = g_gps.t_ns && now - g_gps.t_ns < SHADOW_FRESH_NS;
+        if (on && !S.shadow_on) evq_post("SHADOW_START", "real-car shadow mode: GPS fixes arriving, no actuation");
+        if (!on && S.shadow_on) evq_post("SHADOW_END", "no GPS fix for 3 s (would-limit %u, would-stop %u)", S.shadow_limit_n, S.shadow_stop_n);
+        S.shadow_on = on;
+        if (on) {
+            bool pf = g_perc.t_ns && now - g_perc.t_ns < PERC_FRESH_NS;
+            double vm = 0.0;
+            int st = tether_shadow_eval(&P, g_gps.v, pf ? g_perc.d : -1.0, tl, S.lat.valid, &vm);
+            const char *why = st == SHADOW_STOP ? (!S.lat.valid ? "latency unknown" : "latency above threshold")
+                            : st == SHADOW_LIMIT ? "speed above envelope" : "";
+            if (st != S.shadow_state && st != SHADOW_OK && now - last_evt > 2000000000ull) {
+                if (st == SHADOW_LIMIT) {
+                    S.shadow_limit_n++;
+                    evq_post("SHADOW_WOULD_LIMIT", "real car at %.0f km/h, Tether permits %.0f km/h (lat %.0f ms)",
+                             g_gps.v * 3.6, vm * 3.6, tl);
+                } else {
+                    S.shadow_stop_n++;
+                    evq_post("SHADOW_WOULD_STOP", "%s at %.0f km/h: controlled stop would take %.0f m",
+                             why, g_gps.v * 3.6, g_gps.v * g_gps.v / (2.0 * P.a_mrm));
+                }
+                last_evt = now;
+            }
+            S.shadow_state = (uint8_t)st;
+            S.shadow_v = g_gps.v; S.shadow_vmax = vm; S.shadow_lat = g_gps.lat; S.shadow_lon = g_gps.lon;
+            snprintf(S.shadow_reason, sizeof(S.shadow_reason), "%s", why);
+        } else { S.shadow_state = SHADOW_OK; S.shadow_reason[0] = 0; }
+    }
 
     /* 4/5. faults and mode logic */
     S.cmd_age_ms = S.armed ? station_age_ms(S.op, now) : 1e9;
@@ -350,7 +405,7 @@ int main(int argc, char **argv)
     evq_post("ENVELOPE_START", "envelope controller online (%s)", d);
 
     union {
-        tmsg_hdr_t hdr; tmsg_opcmd_t op; tmsg_station_t st; tmsg_inject_t inj; uint8_t raw[512];
+        tmsg_hdr_t hdr; tmsg_opcmd_t op; tmsg_station_t st; tmsg_inject_t inj; tmsg_perc_t perc; tmsg_shadow_t sh; uint8_t raw[512];
     } m;
     tipc_info_t info;
     uint64_t last_tick = 0;
@@ -370,7 +425,9 @@ int main(int argc, char **argv)
         if (n < (int)sizeof(tmsg_hdr_t)) { tipc_error(srv, info.rcvid, EINVAL); continue; }
         size_t need = m.hdr.type == TMSG_OPCMD ? sizeof(tmsg_opcmd_t)
                     : (m.hdr.type == TMSG_ARM || m.hdr.type == TMSG_HANDOVER) ? sizeof(tmsg_station_t)
-                    : m.hdr.type == TMSG_INJECT ? sizeof(tmsg_inject_t) : sizeof(tmsg_hdr_t);
+                    : m.hdr.type == TMSG_INJECT ? sizeof(tmsg_inject_t)
+                    : m.hdr.type == TMSG_PERC ? sizeof(tmsg_perc_t)
+                    : m.hdr.type == TMSG_SHADOW ? sizeof(tmsg_shadow_t) : sizeof(tmsg_hdr_t);
         if ((size_t)n < need) { tipc_error(srv, info.rcvid, EINVAL); continue; }
         switch (m.hdr.type) {
         case TMSG_OPCMD: {
@@ -388,6 +445,21 @@ int main(int argc, char **argv)
         case TMSG_ARM:      m.st.a[15] = 0; handle_arm(m.st.a); break;
         case TMSG_HANDOVER: m.st.a[15] = m.st.b[15] = 0; handle_handover(m.st.a, m.st.b); break;
         case TMSG_INJECT:   m.inj.key[15] = 0; handle_inject(m.inj.key, m.inj.value); break;
+        case TMSG_PERC:
+            m.perc.label[15] = 0;
+            if (isfinite(m.perc.d_m) && m.perc.d_m <= 200.0) {
+                g_perc.d = m.perc.d_m < 0.0 ? -1.0 : (m.perc.d_m < 0.5 ? 0.5 : m.perc.d_m);
+                snprintf(g_perc.label, sizeof(g_perc.label), "%s", m.perc.label);
+                g_perc.t_ns = tether_now_ns();
+            }
+            break;
+        case TMSG_SHADOW:
+            if (isfinite(m.sh.v) && m.sh.v >= 0.0 && m.sh.v < 120.0 && isfinite(m.sh.lat) && isfinite(m.sh.lon) &&
+                fabs(m.sh.lat) <= 90.0 && fabs(m.sh.lon) <= 180.0) {
+                g_gps.v = m.sh.v; g_gps.lat = m.sh.lat; g_gps.lon = m.sh.lon;
+                g_gps.t_ns = tether_now_ns();
+            }
+            break;
         case TMSG_GET_STATUS: break;
         case TMSG_GET_COV: tipc_reply(srv, info.rcvid, &g_cov, sizeof(g_cov)); continue;
         default: tipc_error(srv, info.rcvid, ENOSYS); continue;

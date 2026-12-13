@@ -9,6 +9,7 @@
 #   scripts/tether.sh report    fetch the event log and build report.html (tools/trip-report.js)
 #   scripts/tether.sh down      stop the VM and the station started by this script
 #   scripts/tether.sh preflight recording readiness check (host, PKI, QNX, station, TLS, devices)
+#   scripts/tether.sh tunnel    free Cloudflare quick tunnel to the running station for a phone on mobile data (shadow mode)
 #
 # Environment: HTTP_PORT (8090), HTTPS_PORT (8443), SSH_PORT (2240), VM (~/tether-vm), QNX_SDP (~/qnx800).
 # Only the VM from $VM/qemu.pid is ever stopped; other QEMU VMs are never touched.
@@ -89,12 +90,16 @@ urls() {
   ips="$(hostname -I 2>/dev/null)"
   echo
   say "station URLs (self-signed certificate: accept it once per device)"
-  local k=""; [ -s "$ROOT/station/.token" ] && k="?k=$(cat "$ROOT/station/.token")"
-  echo "    every page needs the session token: use the URLs the station prints (they end in ?k=<token>; also in station/.token)"
-  echo "    laptop, no cert prompt   http://localhost:$HTTP_PORT/$k"
-  echo "    mission (TV)             https://localhost:$HTTPS_PORT/mission.html<?k=token>"
-  echo "    operator (iPad)          https://<windows-lan-ip>:9443/operator.html<?k=token>   (through the proxy below)"
-  echo "    camera (phone)           https://<windows-lan-ip>:9443/camera.html<?k=token>"
+  # role tokens (docs/PROTOCOL.md 7.1): every device gets the URL with ITS OWN token (station/.tokens)
+  local tf="$ROOT/station/.tokens" to tc tm
+  tk() { sed -n "s/.*\"$1\": *\"\([0-9a-f]*\)\".*/\1/p" "$tf" 2>/dev/null | head -1; }
+  to=$(tk operator); tc=$(tk camera); tm=$(tk mission)
+  if [ -z "$to" ]; then echo "    no station/.tokens yet: start the station first (scripts/tether.sh up)"; to='<operator-token>'; tc='<camera-token>'; tm='<mission-token>'; fi
+  echo "    each device needs the token of its role (one role per token; station/.tokens)"
+  echo "    laptop launcher          http://localhost:$HTTP_PORT/      (loopback only; lists every role's link)"
+  echo "    mission (TV)             https://localhost:$HTTPS_PORT/mission.html?k=$tm"
+  echo "    operator (iPad)          https://<windows-lan-ip>:9443/operator.html?k=$to   (through the proxy below)"
+  echo "    camera (phone)           https://<windows-lan-ip>:9443/camera.html?k=$tc"
   echo "    phones/iPad on Wi-Fi need the Windows-side proxy:  node station/lan-proxy.js   (or scripts\\tether.ps1 up)"
   for ip in $ips; do echo "    WSL address              https://$ip:$HTTPS_PORT/ (reachable from Windows only)"; done
   echo "    hands-free demo          node tools/autodrive.js --url ws://localhost:$HTTP_PORT/ws --scenario demo"
@@ -107,7 +112,7 @@ start_station_bg() {
   : > "$STATION_LOG"
   ( cd "$ROOT" && nohup setsid node station/server.js --http-port "$HTTP_PORT" --https-port "$HTTPS_PORT" --pki "$ROOT/pki" > "$STATION_LOG" 2>&1 & echo $! > "$PIDFILE" )
   local i
-  for i in $(seq 1 20); do station_up && return 0; sleep 0.5; done
+  for i in $(seq 1 80); do station_up && return 0; sleep 0.5; done
   tail -5 "$STATION_LOG"; die "station did not start"
 }
 
@@ -200,7 +205,7 @@ cmd_down() {
   fi
 }
 
-usage() { sed -n 2,15p "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n 2,16p "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 c="${1:-}"; [ $# -gt 0 ] && shift
 case "$c" in
@@ -212,6 +217,7 @@ case "$c" in
   report) cmd_report "$@" ;;
   down) cmd_down "$@" ;;
   preflight) exec "$ROOT/scripts/preflight.sh" "$@" ;;
+  tunnel) exec "$ROOT/scripts/tunnel.sh" --https-port "$HTTPS_PORT" "$@" ;;
   ""|-h|--help|help) usage ;;
   *) usage; exit 2 ;;
 esac

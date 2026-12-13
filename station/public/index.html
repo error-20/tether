@@ -36,9 +36,15 @@ code{font-family:var(--mono);color:#cfe1ff}
 </div>
 <script src="common.js"></script>
 <script>
-T.connect({role:'mission',id:'index',on:{status:s=>{
-  dl.className='dot '+(s.link_up?'on':'off'); dv.className='dot '+(s.video_up?'on':'off');
-  ops.textContent='operators '+s.operators.length; cams.textContent='cameras '+s.cameras.length;}}});
-document.getElementById('hint').innerHTML = location.protocol==='https:' ? '' :
+// The launcher hands every device its own role token, so the station serves this page (and /api/launcher) only on loopback
+// or with the admin token (?k=<admin>). Operator, camera and mission/road pages then get links carrying their own token.
+if (location.protocol !== 'https:') document.getElementById('hint').innerHTML =
   'Phone camera and iPad tilt need HTTPS: open <code>https://&lt;this-host&gt;:8443/</code> and accept the self-signed certificate once per device.';
+fetch('/api/launcher', { headers: { 'x-tether-token': T.token || '' }, cache: 'no-store' }).then(r => r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))).then(tk => {
+  const role = { 'operator.html': 'operator', 'camera.html': 'camera', 'mission.html': 'mission', 'road.html': 'mission' };
+  for (const a of document.querySelectorAll('a.card')) { const f = a.getAttribute('href').split('?')[0]; if (role[f]) a.href = f + '?k=' + encodeURIComponent(tk[role[f]]); }
+  T.connect({role:'mission',id:'index',token:tk.mission,on:{status:s=>{
+    dl.className='dot '+(s.link_up?'on':'off'); dv.className='dot '+(s.video_up?'on':'off');
+    ops.textContent='operators '+s.operators.length; cams.textContent='cameras '+s.cameras.length;}}});
+}).catch(e => { document.getElementById('hint').textContent = 'Launcher unavailable (' + e.message + '): open the page URL printed by the station for this device.'; });
 </script></body></html>

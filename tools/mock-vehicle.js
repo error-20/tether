@@ -7,6 +7,8 @@
  * Two outbound TLS 1.3 connections (mutual certificates: ca.crt, vehicle.crt, vehicle.key; server name
  * tether-station), newline-framed messages, reconnect every 1 s. Non-finite command fields are rejected; INJECT can
  * only tighten; the car measures the loop with the echoed tv (CMD echo and video G2G tv_cap).
+ * Protocol 9: PERC (perception cross-check, only ever tightens the free distance, ignored when older than 700 ms) and GPS
+ * (shadow mode: a real car, Tether reports what it WOULD do) -> TEL.perc / TEL.shadow, events PERCEPTION_TIGHTEN, SHADOW_*.
  */
 const tls = require('tls');
 const crypto = require('crypto');
@@ -17,7 +19,7 @@ const HOST = arg('host', '127.0.0.1'), LINK = +arg('link', 47000), VIDEO = +arg(
 const quiet = process.argv.includes('--quiet');
 const PKI = path.resolve(arg('pki', path.join(__dirname, '..', 'pki')));
 let CREDS;
-try { CREDS = { ca: fs.readFileSync(path.join(PKI, 'ca.crt')), cert: fs.readFileSync(path.join(PKI, 'vehicle.crt')), key: fs.readFileSync(path.join(PKI, 'vehicle.key')) }; }
+try { CREDS = { ca: fs.readFileSync(path.join(PKI, 'ca.crt')), cert: fs.readFileSync(path.join(PKI, 'vehicle.crt')), key: fs.readFileSync(path.join(PKI, 'vehicle.key')) }; try { CREDS.crl = fs.readFileSync(path.join(PKI, 'ca.crl')); } catch (_) { } }
 catch (e) { console.error('mock-vehicle: no usable PKI in ' + PKI + ' (ca.crt, vehicle.crt, vehicle.key; run scripts/gen-pki.sh or pass --pki)'); process.exit(2); }
 let authRej = 0; // kept in TEL for dashboards: TLS refusals on the vehicle side
 
@@ -54,7 +56,12 @@ const S = {
   g2g: 150, g2gList: [], lastG2g: 0, haveG2g: false, up: 40, rtt: 0, camRange: 40, CAM_DEFAULT: 40, loopList: [], vloopList: [], lat_mrm: 600,
   lastUpT: 0, lastLoopT: 0, lastVloopT: 0,
   lastPongT: 0,
+  perc: null,   // {d, label, conf, t}  last PERC line (protocol 9.1)
+  gps: null,    // {v, lat, lon, acc, hdg, t}  last GPS line (protocol 9.2)
+  percTight: false, percTightAt: 0,
+  sh: { on: false, state: 'OK', limit_n: 0, stop_n: 0, v: 0, vmax: 0, reason: '', lat: 0, lon: 0, evAt: {} },
 };
+const PERC_FRESH_MS = 700, GPS_FRESH_MS = 3000;
 let lastLinkPkt = 0;
 
 function pointInPoly(px, py, poly) {
@@ -90,7 +97,7 @@ function obsDist() {
 function chan(name, port, onLine) {
   const c = { name, sock: null };
   const connect = () => {
-    const sock = tls.connect({ host: HOST, port, servername: 'tether-station', ca: CREDS.ca, cert: CREDS.cert, key: CREDS.key,
+    const sock = tls.connect({ host: HOST, port, servername: 'tether-station', ca: CREDS.ca, cert: CREDS.cert, key: CREDS.key, crl: CREDS.crl,   // crl: pki/ca.crl if present (a revoked or expired CRL makes the station refused)
       minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3' });
     let buf = '';
     sock.setNoDelay(true); sock.setEncoding('utf8');
@@ -140,6 +147,18 @@ function onLinkLine(payload) {
       // car-measured command loop (4.2): the 7th field is mandatory (6.2); without it the loop sample goes stale
       const echo = fnum(p[7]);
       if (finite(echo) && echo > 0) { const loop = vnow() - echo; if (loop >= 0 && loop <= 10000) { S.loopList.push(loop); if (S.loopList.length > 40) S.loopList.shift(); S.lastLoopT = Date.now(); } }
+      break;
+    }
+    case 'PERC': {   // PERC <d_m> <label> <conf>: d 0.5..200 or -1 (detector running, path clear)
+      const d = fnum(p[1]), conf = fnum(p[3]);
+      if (!finite(d) || !(d === -1 || (d >= 0.5 && d <= 200)) || !/^[a-z_]{1,15}$/.test(p[2] || '') || !finite(conf) || conf < 0 || conf > 100 || p.length !== 4) break;
+      S.perc = { d, label: p[2], conf: Math.round(conf), t: Date.now() };
+      break;
+    }
+    case 'GPS': {    // GPS <speed_mps> <lat> <lon> <acc_m> <hdg_deg>
+      const v = fnum(p[1]), lat = fnum(p[2]), lon = fnum(p[3]), acc = fnum(p[4]), hdg = fnum(p[5]);
+      if (![v, lat, lon, acc, hdg].every(finite) || v < 0 || v > 150 || Math.abs(lat) > 90 || Math.abs(lon) > 180 || acc < 0 || !(hdg === -1 || (hdg >= 0 && hdg <= 360)) || p.length !== 6) break;
+      S.gps = { v, lat, lon, acc, hdg, t: Date.now() };
       break;
     }
     case 'ARM': if (ID_RE.test(p[1] || '')) tryArm(p[1]); else evt('ARM_REJECTED', 'invalid station id'); break;
@@ -217,6 +236,18 @@ function p95(a) { if (!a.length) return 0; const s = a.slice().sort((x, y) => x 
 S.total = 190;
 let fenceBreached = false, colliding = false;
 
+// The v_max function: physics (stop within d_free - margin given the latency the envelope uses), capped at 80 km/h, bounded by the
+// StVFernLV 2.6.3 adapted speed, with the creep speed. Used for the simulated car AND for shadow mode.
+function envelopeVmax(dFree, usedMs, totalMs) {
+  const tl = usedMs / 1000, d = Math.max(0, dFree - MARGIN);
+  let v = Math.min(V_CAP, Math.max(0, A_BRAKE * (-tl + Math.sqrt(tl * tl + 2 * d / A_BRAKE))));
+  const alert = totalMs > 200, vAdapt = alert ? V_CAP * 0.2 / (totalMs / 1000) : V_CAP;
+  v = Math.min(v, vAdapt);
+  if (dFree > 1.2 && totalMs < 600) v = Math.max(v, 1.0);   // creep speed so the operator can steer around a blocker
+  return { v, vAdapt, alert };
+}
+const percFresh = now => !!S.perc && now - S.perc.t < PERC_FRESH_MS;
+
 function step(dt) {
   const now = Date.now();
   const p = p95(S.g2gList), gAge = S.lastG2g ? now - S.lastG2g : 0;
@@ -240,15 +271,17 @@ function step(dt) {
   const inFence = pointInPoly(S.x, S.y, MAP.fence);
   const dFence = inFence ? rayPoly(S.x, S.y, dx, dy, MAP.fence, 200) : 0;
   const dObs = obsDist(), dCam = S.camRange;
-  const dFree = Math.min(dCam, dObs, dFence);
-  const tl = S.used / 1000;
-  const d = Math.max(0, dFree - MARGIN);
-  let vmax = Math.min(V_CAP, Math.max(0, A_BRAKE * (-tl + Math.sqrt(tl * tl + 2 * d / A_BRAKE))));
+  // 9.1: a fresh perception distance may only TIGHTEN the free distance (never loosen it)
+  const dOwn = Math.min(dCam, dObs, dFence), dPerc = percFresh(now) && S.perc.d > 0 ? S.perc.d : Infinity;
+  const dFree = Math.min(dOwn, dPerc);
+  const tight = dPerc < dOwn - 0.05;
+  if (tight && !S.percTight && now - S.percTightAt > 2000) { S.percTightAt = now; evt('PERCEPTION_TIGHTEN', `${S.perc.label} ${S.perc.d.toFixed(1)} m: free distance ${dOwn.toFixed(1)} -> ${dFree.toFixed(1)} m`); }
+  S.percTight = tight;
   // 4.3: StVFernLV Annex 1 2.6.3 adapted speed, enforced as v_max = min(physics, v_adapt)
   S.latSum = S.total; S.latAlert = S.latSum > 200;
-  S.vAdapt = S.latAlert ? V_CAP * 0.2 / (S.latSum / 1000) : V_CAP;
-  vmax = Math.min(vmax, S.vAdapt);
-  if (dFree > 1.2 && S.total < 600) vmax = Math.max(vmax, 1.0); // creep speed so the operator can steer around a blocker
+  const env = envelopeVmax(dFree, S.used, S.total);
+  S.vAdapt = env.vAdapt;
+  let vmax = env.v;
 
   // MRM triggers
   if (S.armed && S.mode !== 'MRM') {
@@ -290,8 +323,29 @@ function step(dt) {
   if (S.mode === 'NORMAL' || S.mode === 'LIMITED') S.src = src;
   S.vmax = vmax; S.clamp = clamp; S.cmdAge = cmdAge;
   S.dFree = dFree; S.dCam = dCam; S.dObs = dObs; S.dFence = dFence; S.inFence = inFence; S.gAge = gAge; S.stale = stale; S.p95 = p;
+  shadowStep(now, stale);
   if (clamp && !S.clampLogged) { S.clampLogged = true; evt('ENVELOPE_INTERVENTION', `operator demand limited: v=${(S.v * 3.6).toFixed(1)} km/h v_max=${(vmax * 3.6).toFixed(1)} km/h | lat ${Math.round(S.used)} ms | free ${dFree.toFixed(0)} m`); }
   if (!clamp && S.clampLogged) { S.clampLogged = false; evt('ENVELOPE_RELEASE', 'operator demand within envelope'); }
+}
+// ---- shadow mode (9.2): the phone's GPS speed is the REAL car's speed; Tether never actuates, it reports what it WOULD do.
+// shadow v_max = the same envelope function, with free distance = min(cam_range, fresh perception d) and the measured latency.
+function shadowStep(now, stale) {
+  const g = S.gps, sh = S.sh, on = !!g && now - g.t < GPS_FRESH_MS;
+  if (on && !sh.on) { sh.on = true; sh.state = 'OK'; sh.limit_n = 0; sh.stop_n = 0; sh.evAt = {}; evt('SHADOW_START', `GPS fix acc ${g.acc.toFixed(0)} m, ${(g.v * 3.6).toFixed(0)} km/h`); }
+  if (!on && sh.on) { sh.on = false; evt('SHADOW_END', `would limit ${sh.limit_n}x, would stop ${sh.stop_n}x`); sh.v = 0; sh.vmax = 0; sh.state = 'OK'; sh.reason = ''; }
+  if (!sh.on) return;
+  const dPerc = percFresh(now) && S.perc.d > 0 ? S.perc.d : Infinity;
+  const dFree = Math.min(S.camRange, dPerc);
+  const env = envelopeVmax(dFree, S.used, S.total);
+  sh.v = g.v; sh.vmax = Math.min(80 / 3.6, env.v); sh.lat = g.lat; sh.lon = g.lon;
+  let st = 'OK', why = '';
+  if (g.v > 0.5 && (stale || S.total > S.lat_mrm)) { st = 'STOP'; why = stale ? 'latency stale (a car-measured sample is missing: is an operator page open?)' : `latency ${Math.round(S.total)} ms > ${S.lat_mrm} ms`; }
+  else if (g.v > sh.vmax + 0.5) { st = 'LIMIT'; why = `${(g.v * 3.6).toFixed(0)} km/h > v_max ${(sh.vmax * 3.6).toFixed(0)} km/h (free ${dFree.toFixed(0)} m, latency ${Math.round(S.used)} ms${dPerc < S.camRange ? ', perception ' + S.perc.label : ''})`; }
+  if (st !== sh.state && st !== 'OK' && now - (sh.evAt[st] || 0) > 2000) {   // counts transitions into LIMIT / STOP
+    sh.evAt[st] = now;
+    if (st === 'LIMIT') { sh.limit_n++; evt('SHADOW_WOULD_LIMIT', why); } else { sh.stop_n++; evt('SHADOW_WOULD_STOP', why); }
+  }
+  sh.state = st; sh.reason = st === 'OK' ? '' : why;
 }
 function startMrm(reason) {
   S.mode = 'MRM'; S.src = 'MRM'; S.hazard = true; S.mrm_reason = reason;
@@ -308,6 +362,8 @@ function tel() {
     d_free: r(S.dFree), d_cam: r(S.dCam), d_obs: r(S.dObs), d_fence: r(S.dFence),
     clamp: !!S.clamp, in_fence: !!S.inFence, op: S.op, cmd_age: Math.min(99999, Math.round(S.cmdAge || 0)), armed: S.armed,
     mrm_reason: S.mode === 'MRM' ? S.mrm_reason : '', seq: ++S.seq,
+    perc: (() => { const f = percFresh(Date.now()); return { on: f, d: f ? S.perc.d : -1, label: f ? S.perc.label : 'none', tight: f && !!S.percTight }; })(),
+    shadow: { on: S.sh.on, v: r(S.sh.v), v_max: r(S.sh.vmax), state: S.sh.state, limit_n: S.sh.limit_n, stop_n: S.sh.stop_n, lat: S.sh.on && S.gps ? S.gps.lat : 0, lon: S.sh.on && S.gps ? S.gps.lon : 0, reason: S.sh.reason },
   };
   txl('TEL ' + JSON.stringify(o));
 }

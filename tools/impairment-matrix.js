@@ -18,7 +18,7 @@
  *      separately, e.g. host load), anything else is an unexplained failure
  *
  *   node tools/impairment-matrix.js [--runs 5] [--profiles wifi_good,link_cut] [--seconds 40]
- *        [--url ws://localhost:8090/ws] [--token <hex>|default station/.token] [--out results.json] [--md docs/RESULTS.md]
+ *        [--url ws://localhost:8090/ws] [--tokens-file <path>|default station/.tokens] [--out results.json] [--md docs/RESULTS.md]
  *        [--trace file.csv]       add a user-supplied trace as profile "trace:<name>" (CSV t_s,delay_ms,jitter_ms,loss_pct)
  *        [--tc]                   impair with Linux tc netem (sudo scripts/netem.sh) instead of the station's impair message
  *        [--tc-iface lo] [--tc-ports 8090,47000,47001]
@@ -56,15 +56,10 @@ if (flag('help') || flag('h')) {
   process.exit(0);
 }
 
-// Browser/session token (docs/PROTOCOL.md 4.4): --token <hex>, else the station's station/.token
-function readToken() {
-  const t = arg('token', '');
-  if (t) return String(t);
-  try { return fs.readFileSync(path.join(__dirname, '..', 'station', '.token'), 'utf8').trim(); } catch (_) { return ''; }
-}
+// Role tokens (docs/PROTOCOL.md 7.1): station/.tokens, one token per role
 const O = {
   url: arg('url', 'ws://localhost:8090/ws'),
-  token: readToken(),
+  tokens: require('./role-tokens').readTokens(arg),
   runs: Math.max(1, Math.round(+arg('runs', 5))),
   profiles: arg('profiles', 'wifi_good,wifi_degraded,walking_away,cellular_bursty,handover_spike,link_cut').split(',').map(s => s.trim()).filter(Boolean),
   seconds: +arg('seconds', 40),
@@ -267,7 +262,7 @@ class Conn {
     this.ws.on('text', s => this._text(s));
     this.ws.on('close', () => { if (!closing) die('websocket closed (' + this.role + ')', 2); });
     this.ws.on('error', e => { if (!closing) die('websocket error (' + this.role + '): ' + e.message, 2); });
-    this.ws.send({ type: 'hello', role: this.role, id: this.id, token: O.token });
+    this.ws.send({ type: 'hello', role: this.role, id: this.id, token: O.tokens[this.role] });
     this.timer = setInterval(() => this.ws.send({ type: 'sync', c: performance.now() }), 1000);
     for (let i = 0; i < 10; i++) { this.ws.send({ type: 'sync', c: performance.now() }); await sleep(40); }
     for (let i = 0; i < 50 && !this.synced; i++) await sleep(20);

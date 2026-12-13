@@ -34,8 +34,9 @@ int main(int argc, char **argv)
     const char *host = "10.0.2.2";
     int port = 47001, uid = 0, opt;
     const char *ca = "/data/tether/keys/ca.crt", *cert = "/data/tether/keys/vehicle.crt";
-    const char *key = "/data/tether/keys/vehicle.key", *sname = "tether-station";
-    while ((opt = getopt(argc, argv, "s:p:U:A:C:K:N:")) != -1) {
+    const char *key = "/data/tether/keys/vehicle.key", *sname = "tether-station", *crl = NULL;   /* -R: CRL (PROTOCOL 8); none = unchanged */
+    while ((opt = getopt(argc, argv, "s:p:U:A:C:K:N:R:")) != -1) {
+        if (opt == 'R') crl = optarg;
         if (opt == 'A') ca = optarg;
         if (opt == 'C') cert = optarg;
         if (opt == 'K') key = optarg;
@@ -52,6 +53,11 @@ int main(int argc, char **argv)
     tls_chan_t *tc = tls_chan_new(host, port, ca, cert, key, sname);
     if (!tc) {
         tlog("FATAL: cannot load the TLS identity (%s, %s, %s); refusing to run an unauthenticated video channel", ca, cert, key);
+        sleep(5);
+        return 1;
+    }
+    if (crl && tls_chan_set_crl(tc, crl) != 0) {   /* a CRL was asked for but cannot be used: fail closed */
+        tlog("FATAL: cannot load the revocation list %s; refusing to run without the revocation check that was asked for", crl);
         sleep(5);
         return 1;
     }

@@ -98,3 +98,17 @@ A fresh independent auditor, given the code but not our conclusions, reviewed th
 | Low | L7 `gen-pki.sh` chmod on any directory | code | only on a directory it created | code |
 | Low | L8 `stop-qemu.sh` could signal a non-QEMU pid | auditor | signals a pid only after checking that it is a qemu-system process with Tether's forwarding rule | code |
 | Low | L9 the policy review parsed one rule shape | auditor (speculative) | any vehicle-channel rule outside the understood forms now fails the review; the runtime check on the secure image remains the gate | `secpol_review.py` |
+
+## Round 3 (2026-12-13): closing the listed limits
+
+Limits that were listed honestly in the README and have since been closed in code. Each was tested on the host and in the QNX campaign.
+
+| Was a limit | Now | Evidence |
+|---|---|---|
+| ESP32 firmware never compiled | compiles for `esp32:esp32:esp32` with `--warnings all`, 0 warnings; one real error fixed (HMAC API removed in mbedTLS 4); compiled in CI | `firmware` CI job; not flashed |
+| Browser roles self-declared with one shared token; HTML pages not gated at all | one token per role; pages, APIs and the WebSocket `hello` accept only the right role's token; launcher on loopback or with the admin token | `tools/station-hardening-check.js` (role × token matrix) |
+| MRM eased steering to straight | stop in lane: follows the road centreline at the car's lateral offset while that path is free, otherwise holds the arc the envelope checked | `test_core.c` (corner, straight, blocked lane, off-road) |
+| Camera sensor delay only a constant | measured from the frame's capture time where the browser exposes it and added to glass-to-glass; constant kept as margin | hardening check; not yet seen on a real phone camera |
+| No certificate revocation | CRL: `gen-pki.sh revoke|reissue|crl`; vehicle and station refuse a revoked peer; an expired CRL fails closed | `integration_host.sh` rogue stations 3 and 4; `station-tls-check.js` |
+| Free space from the world model only | optional camera perception bounds the free distance (tighten only, ignored after 700 ms) | `test_core.c`; integration check (j) |
+| Simulated vehicle only | shadow mode against a real car's GPS speed: would-limit / would-stop verdicts recorded in the hash chain, no actuation | `test_core.c`; integration check (k); no real drive yet |
