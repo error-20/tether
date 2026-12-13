@@ -13,7 +13,7 @@
  *
  * Options
  *   --url ws://localhost:8090/ws    station (ws:// to the HTTP port; wss:// accepted, self-signed OK)
- *   --token <hex>                   station session token (default: read station/.token)
+ *   --tokens-file <path>            role tokens (default: station/.tokens; joins as operator + camera + mission); --token-<role> <hex> overrides one
  *   --id autopilot                  operator id (the camera is <id>-cam, the console <id>-dir; ids are [A-Za-z0-9_-]{1,15}, 6.1)
  *   --speed 50                      cruise speed, km/h (the vehicle envelope clamps it anyway)
  *   --seconds N | --minutes N       duration (drive: default until Ctrl-C; soak: default 3 min)
@@ -50,15 +50,10 @@ if (flag('help') || flag('h') || argv.includes('-h')) {
   process.exit(0);
 }
 
-// Browser/session token (docs/PROTOCOL.md 4.4): --token <hex>, else the station's station/.token
-function readToken() {
-  const t = arg('token', '');
-  if (t) return String(t);
-  try { return fs.readFileSync(path.join(__dirname, '..', 'station', '.token'), 'utf8').trim(); } catch (_) { return ''; }
-}
+// Role tokens (docs/PROTOCOL.md 7.1): station/.tokens, one token per role
 const O = {
   url: arg('url', 'ws://localhost:8090/ws'),
-  token: readToken(),
+  tokens: require('./role-tokens').readTokens(arg),
   id: arg('id', 'autopilot'),
   scenario: arg('scenario', 'drive'),
   speed: +arg('speed', 50) / 3.6,
@@ -178,7 +173,7 @@ class Conn {
     this.ws.on('text', s => this._text(s));
     this.ws.on('close', () => { if (!closing) fatal('websocket closed (' + this.role + ')', 2); });
     this.ws.on('error', e => { if (!closing) fatal('websocket error (' + this.role + '): ' + e.message, 2); });
-    this.ws.send({ type: 'hello', role: this.role, id: this.id, token: O.token });
+    this.ws.send({ type: 'hello', role: this.role, id: this.id, token: O.tokens[this.role] });
     this.timer = setInterval(() => this.ws.send({ type: 'sync', c: performance.now() }), 1000);
     for (let i = 0; i < 10; i++) { this.ws.send({ type: 'sync', c: performance.now() }); await sleep(40); }
     for (let i = 0; i < 50 && !this.synced; i++) await sleep(20);

@@ -9,6 +9,9 @@ typedef struct tls_chan tls_chan_t;
 /* NULL if the CA, certificate or key cannot be loaded (callers refuse to run). */
 tls_chan_t *tls_chan_new(const char *host, int port, const char *ca, const char *cert,
                          const char *key, const char *servername);
+/* Optional: load a CA-signed CRL and refuse a revoked station certificate (also an expired or missing CRL: fail closed).
+ * 0 on success, -1 if the file cannot be loaded (callers refuse to run). Without this call revocation is not checked. */
+int  tls_chan_set_crl(tls_chan_t *c, const char *crl_path);
 /* (Re)connects when needed, waits up to timeout_ms for data, buffers it.
  * Returns 1 when connected. */
 int  tls_chan_service(tls_chan_t *c, int timeout_ms);

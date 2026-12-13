@@ -34,33 +34,73 @@ jobs:
         run: |
           set -e
           # test PKI (docs/PROTOCOL.md 5.1): station TLS 1.3 server, mock vehicle TLS client; a second PKI plays the attacker.
-          # The station writes its session token to station/.token
+          # The station writes one token per role (operator, camera, mission, admin) to station/.tokens (docs/PROTOCOL.md 7.1)
           sh scripts/gen-pki.sh "$RUNNER_TEMP/pki"
           sh scripts/gen-pki.sh "$RUNNER_TEMP/rogue-pki"
+          # revocation (PROTOCOL 8): keep the vehicle key aside, then `reissue` revokes that certificate, makes a new one and re-issues ca.crl
+          mkdir "$RUNNER_TEMP/stolen-vehicle"
+          cp "$RUNNER_TEMP/pki/vehicle.crt" "$RUNNER_TEMP/pki/vehicle.key" "$RUNNER_TEMP/stolen-vehicle/"
+          sh scripts/gen-pki.sh reissue "$RUNNER_TEMP/pki" vehicle
           node station/server.js --http-port 8092 --https-port 8445 --link-port 47300 --video-port 47301 --pki "$RUNNER_TEMP/pki" > station.log 2>&1 &
           echo $! > station.pid
           node tools/mock-vehicle.js --link 47300 --video 47301 --pki "$RUNNER_TEMP/pki" --quiet > mock.log 2>&1 &
           echo $! > mock.pid
           sleep 3
-          for p in / /operator.html /camera.html /mission.html /common.js; do
-            curl -fsS -o /dev/null "http://localhost:8092$p" && echo "GET $p ok"
+          tk() { sed -n "s/.*\"$1\": *\"\([0-9a-f]*\)\".*/\1/p" station/.tokens | head -1; }
+          # each page opens with its own role token only; the launcher (/) is loopback-only
+          for p in "/" "/operator.html?k=$(tk operator)" "/camera.html?k=$(tk camera)" "/mission.html?k=$(tk mission)" "/road.html?k=$(tk mission)" /common.js; do
+            curl -fsS -o /dev/null "http://localhost:8092$p" || { echo "page ${p%%\?*} failed"; exit 1; }; echo "GET ${p%%\?*} ok"
+          done
+          for p in "/operator.html?k=$(tk camera)" "/camera.html?k=$(tk mission)" "/mission.html?k=$(tk operator)" /operator.html; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:8092$p"); [ "$code" = 401 ] || { echo "wrong-role page ${p%%\?*} returned $code"; exit 1; }
           done
           curl -fsS http://localhost:8092/api/info
           echo
           rc=0
-          # autodrive reads the session token from station/.token
+          # autodrive reads the role tokens from station/.tokens (operator + synthetic camera + mission)
           node tools/autodrive.js --url ws://localhost:8092/ws --scenario drive --seconds 20 --quiet || rc=$?
           # access control: a WebSocket without the token, and a page without ?k=, are refused
           code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8092/api/events); [ "$code" = 401 ] || { echo "api/events without token returned $code"; rc=1; }
-          code=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:8092/api/events?k=$(cat station/.token)"); [ "$code" = 200 ] || { echo "api/events with token returned $code"; rc=1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:8092/api/events?k=$(tk mission)"); [ "$code" = 200 ] || { echo "api/events with token returned $code"; rc=1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:8092/api/events?k=$(tk camera)"); [ "$code" = 401 ] || { echo "api/events with the camera token returned $code"; rc=1; }
           # 6.4: plain HTTP is bound to loopback only (LAN clients use HTTPS)
           ss -ltn | grep ':8092 ' | grep -q '127.0.0.1:8092' || { echo "plain HTTP is not loopback-only"; ss -ltn | grep ':8092 '; rc=1; }
           # 6.1 / 6.4: id grammar, pre-hello 4 KiB cap (7 MB frame), cmd rate cap, 5 s auth timeout, TLS pending cap / handshake timeout
           node tools/station-hardening-check.js --http-port 8092 --link-port 47300 --pid "$(cat station.pid)" || rc=1
-          # TLS: no client cert, rogue-CA cert, wrong CN and TLS 1.2 are refused; the vehicle cert is served
-          node tools/station-tls-check.js --pki "$RUNNER_TEMP/pki" --rogue-pki "$RUNNER_TEMP/rogue-pki" --link 47300 || rc=1
+          # TLS: no client cert, rogue-CA cert, wrong CN, TLS 1.2 and a REVOKED vehicle cert are refused; the vehicle cert is served
+          node tools/station-tls-check.js --pki "$RUNNER_TEMP/pki" --rogue-pki "$RUNNER_TEMP/rogue-pki" --revoked-pki "$RUNNER_TEMP/stolen-vehicle" --link 47300 || rc=1
+          # perception maths (PROTOCOL 9.1): distance, corridor, smoothing
+          node tools/perception-selftest.js || rc=1
           # trip-report: keyed chain, truncation and rehash must be detected
           node tools/trip-report-selftest.js || rc=1
           kill "$(cat station.pid)" "$(cat mock.pid)" 2>/dev/null || true
           if [ "$rc" -ne 0 ]; then tail -n 30 station.log mock.log; fi
           exit $rc
+
+  firmware:
+    # Compiles hardware/esp32-rc for an ESP32 dev board (compile only; flashing a real car is a manual step).
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ARDUINO_CLI_VERSION: 1.6.0
+      ESP32_CORE_VERSION: 4.0.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache Arduino core and tools
+        uses: actions/cache@v4
+        with:
+          path: ~/.arduino15/packages
+          key: arduino-esp32-${{ env.ESP32_CORE_VERSION }}
+      - name: Install arduino-cli
+        run: |
+          mkdir -p "$HOME/arduino-cli"
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR="$HOME/arduino-cli" sh -s "$ARDUINO_CLI_VERSION"
+          echo "$HOME/arduino-cli" >> "$GITHUB_PATH"
+      - name: Install ESP32 core (the sketch uses only core libraries, WiFi and mbedTLS/PSA)
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install "esp32:esp32@$ESP32_CORE_VERSION"
+      - name: Compile (every warning is shown; config.h keeps the placeholder key)
+        run: arduino-cli compile --fqbn esp32:esp32:esp32 --warnings all hardware/esp32-rc

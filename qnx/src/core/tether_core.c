@@ -500,6 +500,49 @@ void tether_envelope_compute(const tether_profile_t *p, const tether_world_t *w,
     out->v_max = v;
 }
 
+bool tether_envelope_perception(const tether_profile_t *p, tether_env_out_t *out, double d_perc)
+{
+    if (!isfinite(d_perc) || d_perc < 0.0) return false;
+    double d = d_perc - p->d_margin;
+    if (d < 0.0) d = 0.0;
+    if (d >= out->d_free) return false;
+    out->d_free = d;
+    if (d_perc < out->d_obs) out->d_obs = d_perc;
+    if (!isfinite(out->t_lat_s) || out->t_lat_s < 0.0) { out->v_max = 0.0; return true; }
+    double v = tether_vmax_for(d, out->t_lat_s, p->a_brake);
+    double raw = d_perc - 1.5;                     /* same creep rule as for a mapped obstacle */
+    if (raw > 0.0) {
+        double vc = tether_vmax_for(raw, out->t_lat_s, p->a_brake);
+        if (vc > 0.8) vc = 0.8;
+        if (vc > v) v = vc;
+    }
+    if (v < out->v_max) out->v_max = v;
+    return true;
+}
+
+int tether_shadow_eval(const tether_profile_t *p, double v_real, double d_perc,
+                       double lat_total_ms, bool lat_valid, double *v_max)
+{
+    if (!isfinite(v_real) || v_real < 0.0) v_real = 0.0;
+    if (!lat_valid || !isfinite(lat_total_ms) || lat_total_ms < 0.0 || lat_total_ms > p->lat_mrm_ms) {
+        *v_max = 0.0;                              /* Tether would run the minimal risk maneuver */
+        return v_real > 0.5 ? SHADOW_STOP : SHADOW_OK;
+    }
+    tether_env_out_t e;
+    memset(&e, 0, sizeof(e));
+    e.d_cam = e.d_obs = e.d_fence = p->cam_range;
+    e.d_free = p->cam_range - p->d_margin;
+    if (e.d_free < 0.0) e.d_free = 0.0;
+    e.t_lat_s = lat_total_ms / 1000.0;
+    e.v_max = tether_vmax_for(e.d_free, e.t_lat_s, p->a_brake);
+    if (e.v_max > p->v_cap) e.v_max = p->v_cap;
+    tether_envelope_perception(p, &e, d_perc);
+    double va = tether_regulatory_vmax(p->v_cap, lat_total_ms);
+    if (va < e.v_max) e.v_max = va;
+    *v_max = e.v_max;
+    return v_real > e.v_max + 0.5 ? SHADOW_LIMIT : SHADOW_OK;
+}
+
 void tether_envelope_clamp(const tether_profile_t *p, const tether_vstate_t *s,
                            const tether_opcmd_t *op, tether_env_out_t *env,
                            tether_actuate_t *act)
@@ -557,17 +600,88 @@ void tether_envelope_clamp(const tether_profile_t *p, const tether_vstate_t *s,
     }
 }
 
-void tether_mrm_command(const tether_profile_t *p, const tether_vstate_t *s,
-                        tether_actuate_t *act)
+static double wrap_pi(double a)
+{
+    while (a > M_PI) a -= 2 * M_PI;
+    while (a < -M_PI) a += 2 * M_PI;
+    return a;
+}
+
+/* Lane reference from the road centreline (closed polyline): the curvature the
+ * car must drive to stay parallel to the road at its current lateral offset.
+ * Returns false when the car is not in a lane (off the road, or not heading
+ * along it), in which case the caller keeps the arc it is on. */
+bool tether_lane_curvature(const tether_world_t *w, const tether_profile_t *p,
+                           const tether_vstate_t *s, double *k_out)
+{
+    if (!w || w->n_road < 3 || !isfinite(s->x) || !isfinite(s->y) || !isfinite(s->hdg)) return false;
+    int n = w->n_road, bi = -1;
+    double bd = 1e18, bt = 0;
+    for (int i = 0; i < n; i++) {
+        tvec2_t a = w->road[i], b = w->road[(i + 1) % n];
+        double ex = b.x - a.x, ey = b.y - a.y, L2 = ex * ex + ey * ey;
+        if (L2 < 1e-9) continue;
+        double t = tether_clampd(((s->x - a.x) * ex + (s->y - a.y) * ey) / L2, 0.0, 1.0);
+        double qx = a.x + t * ex - s->x, qy = a.y + t * ey - s->y, d = qx * qx + qy * qy;
+        if (d < bd) { bd = d; bi = i; bt = t; }
+    }
+    if (bi < 0 || sqrt(bd) > w->road_width / 2 + 1.0) return false;      /* not on the road */
+    tvec2_t a = w->road[bi], b = w->road[(bi + 1) % n];
+    double th = atan2(b.y - a.y, b.x - a.x);
+    int dir = cos(wrap_pi(th - s->hdg)) >= 0 ? 1 : -1;                    /* driving with or against the vertex order */
+    if (dir < 0) th = wrap_pi(th + M_PI);
+    double herr = wrap_pi(th - s->hdg);
+    if (fabs(herr) > M_PI / 4) return false;                              /* not heading along the road */
+
+    /* road direction a look-ahead distance further on */
+    double look = tether_clampd(s->v * 0.8, 4.0, 20.0), left = look;
+    double seg = sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y));
+    left -= dir > 0 ? seg * (1.0 - bt) : seg * bt;
+    int i = bi;
+    double th2 = th;
+    for (int guard = 0; left > 0 && guard < n; guard++) {
+        i = ((i + dir) % n + n) % n;
+        tvec2_t c = w->road[i], d = w->road[(i + 1) % n];
+        double l = sqrt((d.x - c.x) * (d.x - c.x) + (d.y - c.y) * (d.y - c.y));
+        th2 = atan2(d.y - c.y, d.x - c.x);
+        if (dir < 0) th2 = wrap_pi(th2 + M_PI);
+        left -= l;
+    }
+    /* feed-forward: the road's turn over the look-ahead; feedback: align with the lane (0.25 rad/m per rad) */
+    double k = wrap_pi(th2 - th) / look + 0.25 * herr;
+    double k_max = tan(p->steer_max) / p->wheelbase;
+    *k_out = tether_clampd(k, -k_max, k_max);
+    return true;
+}
+
+/* Deterministic MRM. Braking is constant. Steering:
+ *   1. stop in lane: follow the road at the current lateral offset, if the car
+ *      is in a lane and that path is free (obstacles, approved area) for the
+ *      whole stopping distance;
+ *   2. otherwise hold the arc the car is on: the path the envelope checked
+ *      while driving.
+ * w may be NULL (no world model): then always 2. */
+void tether_mrm_command(const tether_profile_t *p, const tether_world_t *w,
+                        const tether_vstate_t *s, tether_actuate_t *act)
 {
     act->accel = s->v > 0.05 ? -p->a_mrm : -1.0;  /* hold at standstill */
-    /* Hold the arc the car is on. The MRM has no lane or path information, so
-     * the only path it knows to be free is the one the envelope checked while
-     * the car was driving: the arc of the current wheel angle. Easing back to
-     * straight would leave that arc on a curve. The lateral-acceleration limit
-     * still applies (it only binds if the wheel angle was above it). */
     double st = isfinite(s->steer) ? tether_clampd(s->steer, -p->steer_max, p->steer_max) : 0.0;
-    if (s->v > 1.0) {
+    double k_lane;
+    if (s->v > 0.05 && tether_lane_curvature(w, p, s, &k_lane)) {
+        double d_stop = s->v * s->v / (2.0 * p->a_mrm) + 3.0;
+        double k_hold = tan(st) / p->wheelbase;
+        bool in = tether_point_in_poly(w->fence, w->n_fence, s->x, s->y);
+        double lane_free = tether_arc_obstacles(w, s->x, s->y, s->hdg, k_lane, 1.2, d_stop);
+        double hold_free = tether_arc_obstacles(w, s->x, s->y, s->hdg, k_hold, 1.2, d_stop);
+        if (in) {
+            double f1 = tether_arc_poly(w->fence, w->n_fence, s->x, s->y, s->hdg, k_lane, d_stop);
+            double f2 = tether_arc_poly(w->fence, w->n_fence, s->x, s->y, s->hdg, k_hold, d_stop);
+            if (f1 < lane_free) lane_free = f1;
+            if (f2 < hold_free) hold_free = f2;
+        }
+        if (lane_free >= d_stop - 1e-9 || lane_free >= hold_free) st = atan(k_lane * p->wheelbase);
+    }
+    if (s->v > 1.0) {                             /* lateral acceleration <= 4 m/s^2 */
         double lim = atan(4.0 * p->wheelbase / (s->v * s->v));
         st = tether_clampd(st, -lim, lim);
     }

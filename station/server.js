@@ -25,7 +25,7 @@ function arg(name, def) {
   return def;
 }
 if (process.argv.includes('--help') || process.argv.includes('-h')) {
-  console.log('usage: node server.js [--http-port 8080] [--https-port 8443] [--link-port 47000] [--video-port 47001] [--pki <dir>] [--bind 0.0.0.0] [--http-bind 127.0.0.1] [--san ip1,ip2] [--token <hex>]  (--udp-link/--udp-video are accepted as aliases of --link-port/--video-port)');
+  console.log('usage: node server.js [--http-port 8080] [--https-port 8443] [--link-port 47000] [--video-port 47001] [--pki <dir>] [--bind 0.0.0.0] [--http-bind 127.0.0.1] [--san ip1,ip2] [--tokens-file <path>] [--token-operator|-camera|-mission|-admin <hex>]  (--udp-link/--udp-video are accepted as aliases of --link-port/--video-port)');
   process.exit(0);
 }
 const CFG = {
@@ -39,7 +39,6 @@ const CFG = {
 };
 const PUBLIC = path.join(__dirname, 'public');
 const REPO = path.join(__dirname, '..');
-const TOKEN_FILE = path.join(__dirname, '.token');
 const CERTS = path.join(__dirname, 'certs');
 const UP_TIMEOUT = 2000;
 
@@ -47,22 +46,76 @@ const t0 = Date.now();
 const log = (...a) => console.log(((Date.now() - t0) / 1000).toFixed(1).padStart(7) + 's', ...a);
 // ---------------------------------------------------------------- PKI (docs/PROTOCOL.md 5.1) + browser token (4.4)
 const PKI_DIR = path.resolve(arg('pki', path.join(REPO, 'pki')));
+// CRL (docs/PROTOCOL.md section 8): pki/ca.crl is optional. When present it is handed to the TLS servers, which then refuse a
+// revoked vehicle certificate, and (OpenSSL behaviour) every vehicle once the CRL has expired: fail closed. Read at start.
+function crlTimes(pem) { // { thisUpdate, nextUpdate } of a PEM CRL (Date or null), minimal DER walk
+  const m = /-----BEGIN X509 CRL-----([^-]+)-----END X509 CRL-----/.exec(pem.toString());
+  if (!m) return null;
+  const der = Buffer.from(m[1].replace(/\s+/g, ''), 'base64');
+  const tlv = (o) => { const tag = der[o]; let len = der[o + 1], h = 2; if (len & 0x80) { const n = len & 0x7f; len = 0; for (let i = 0; i < n; i++) len = len * 256 + der[o + 2 + i]; h = 2 + n; } return { tag, h, len, end: o + h + len }; };
+  const time = (t, o) => { const s = der.toString('latin1', o + t.h, o + t.h + t.len); const y = t.tag === 0x17 ? (+s.slice(0, 2) < 50 ? 2000 : 1900) + +s.slice(0, 2) : +s.slice(0, 4); const r = t.tag === 0x17 ? s.slice(2) : s.slice(4); return new Date(Date.UTC(y, +r.slice(0, 2) - 1, +r.slice(2, 4), +r.slice(4, 6), +r.slice(6, 8), +r.slice(8, 10))); };
+  const cl = tlv(0), tbs = tlv(cl.h);
+  let o = cl.h + tbs.h;
+  let t = tlv(o); if (t.tag === 0x02) { o = t.end; t = tlv(o); }   // optional version
+  o = t.end; t = tlv(o); o = t.end;                                 // signature alg, issuer
+  t = tlv(o); const thisUpdate = time(t, o); o = t.end;
+  t = tlv(o); const nextUpdate = (t.tag === 0x17 || t.tag === 0x18) ? time(t, o) : null;
+  return { thisUpdate, nextUpdate };
+}
 function loadPki() {
+  let r;
   try {
-    return { ca: fs.readFileSync(path.join(PKI_DIR, 'ca.crt')), cert: fs.readFileSync(path.join(PKI_DIR, 'station.crt')), key: fs.readFileSync(path.join(PKI_DIR, 'station.key')) };
+    r = { ca: fs.readFileSync(path.join(PKI_DIR, 'ca.crt')), cert: fs.readFileSync(path.join(PKI_DIR, 'station.crt')), key: fs.readFileSync(path.join(PKI_DIR, 'station.key')) };
   } catch (_) { return null; }
+  const crlFile = path.join(PKI_DIR, 'ca.crl');
+  if (fs.existsSync(crlFile)) {
+    try {
+      r.crl = fs.readFileSync(crlFile);
+      tls.createSecureContext({ ca: r.ca, crl: r.crl });   // throws if it does not parse
+      const t = crlTimes(r.crl);
+      if (t && t.nextUpdate && t.nextUpdate < new Date()) log('!! ' + crlFile + ' EXPIRED (' + t.nextUpdate.toISOString() + '): every vehicle will be refused (fail closed). Run scripts/gen-pki.sh crl ' + PKI_DIR + ' and restart');
+      else log('CRL ' + crlFile + ' loaded: revoked vehicle certificates are refused' + (t && t.nextUpdate ? ', valid until ' + t.nextUpdate.toISOString() : ''));
+    } catch (e) { log('!! ' + crlFile + ' is unusable (' + e.message + '): the vehicle link is DISABLED (fail closed)'); return null; }
+  } else log('no ' + crlFile + ': certificate revocation is NOT checked (scripts/gen-pki.sh upgrades an older pki/ in place)');
+  return r;
 }
 const PKI = loadPki();
-const TOKEN = (() => {
-  const t = arg('token', '');
-  if (t) return String(t);
-  return crypto.randomBytes(16).toString('hex');
+// Role tokens (docs/PROTOCOL.md 7.1): one token per role, one role per token. station/.tokens = JSON {operator,camera,mission,admin},
+// mode 0600, reused across restarts while it is valid (delete it to rotate). Overrides: --token-<role> or TETHER_TOKEN_<ROLE>.
+if (arg('token', '')) { console.error('--token was removed (protocol 7): use --token-operator/--token-camera/--token-mission/--token-admin or --tokens-file'); process.exit(2); }
+const TOKENS_FILE = path.resolve(arg('tokens-file', path.join(__dirname, '.tokens')));
+const TOKEN_ROLES = ['operator', 'camera', 'mission', 'admin'];
+const TOKENS = (() => {
+  let have = {};
+  try { have = JSON.parse(fs.readFileSync(TOKENS_FILE, 'utf8')) || {}; } catch (_) { /* first start */ }
+  const out = {};
+  for (const r of TOKEN_ROLES) {
+    const ov = arg('token-' + r, process.env['TETHER_TOKEN_' + r.toUpperCase()] || '');
+    if (ov) {
+      if (String(ov).length < 16) { console.error(`--token-${r} must be at least 16 characters`); process.exit(2); }
+      out[r] = String(ov);
+    } else out[r] = (typeof have[r] === 'string' && /^[0-9a-f]{32}$/.test(have[r])) ? have[r] : crypto.randomBytes(16).toString('hex');
+  }
+  if (new Set(Object.values(out)).size !== TOKEN_ROLES.length) { console.error('role tokens must all differ (a token authorises exactly one role)'); process.exit(2); }
+  return out;
 })();
-try { fs.writeFileSync(TOKEN_FILE, TOKEN + '\n', { mode: 0o600 }); fs.chmodSync(TOKEN_FILE, 0o600); } catch (e) { console.error('!! cannot write', TOKEN_FILE, e.message); }
-function tokenOk(t) {
-  if (typeof t !== 'string' || t.length !== TOKEN.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(t), Buffer.from(TOKEN));
+try { fs.writeFileSync(TOKENS_FILE, JSON.stringify(TOKENS, null, 2) + '\n', { mode: 0o600 }); fs.chmodSync(TOKENS_FILE, 0o600); } catch (e) { console.error('!! cannot write', TOKENS_FILE, e.message); }
+const sha = x => crypto.createHash('sha256').update(String(x)).digest();
+// Constant-time: compare SHA-256 digests (equal length, so neither the length nor the first differing byte leaks).
+function tokenOk(t, role) {
+  const want = TOKENS[role];
+  if (!want || typeof t !== 'string') return false;
+  return crypto.timingSafeEqual(sha(t), sha(want));
 }
+// Which role does this token belong to (null: none)? Always checks all four, no early exit.
+function tokenRole(t) {
+  let found = null;
+  if (typeof t !== 'string') return null;
+  for (const r of TOKEN_ROLES) if (tokenOk(t, r)) found = r;
+  return found;
+}
+const reqToken = req => { let k = ''; try { k = new URL(req.url, 'http://x').searchParams.get('k') || ''; } catch (_) { /* bad url */ } return String(k || req.headers['x-tether-token'] || ''); };
+const isLoopAddr = a => a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1';
 
 process.on('uncaughtException', e => log('!! uncaught', e && e.stack || e));
 process.on('unhandledRejection', e => log('!! unhandled', e && e.stack || e));
@@ -129,7 +182,8 @@ let lastTelAt = 0;     // ms (station clock) of the last TEL, for /api/status
 let rttMs = null;
 let linkConn = null, videoConn = null; // the one authenticated TLS connection per channel
 let linkUp = false, videoUp = false;
-const stats = { cmd_in: 0, cmd_fwd: 0, cmd_drop: 0, frames_in: 0, frames_drop: 0, g2g_fwd: 0, g2g_rej: 0, tel: 0, auth_rej: 0, ws_rej: 0, tls_conn: 0, line_over: 0, cmd_rate: 0, tls_pending_rej: 0 };
+const stats = { cmd_in: 0, cmd_fwd: 0, cmd_drop: 0, frames_in: 0, frames_drop: 0, g2g_fwd: 0, g2g_rej: 0, tel: 0, auth_rej: 0, ws_rej: 0, tls_conn: 0, line_over: 0, cmd_rate: 0, tls_pending_rej: 0, g2g_sensor: 0,
+  perc_fwd: 0, perc_rej: 0, perc_rate: 0, gps_fwd: 0, gps_rej: 0, gps_rate: 0 };   // protocol 9 (perception cross-check, shadow mode)
 
 // ---------------------------------------------------------------- WebSocket (RFC6455)
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
@@ -178,6 +232,7 @@ function handshake(req, socket) {
     addr: (req.socket.remoteAddress || '').replace('::ffff:', ''), frames: 0, bytes: 0, fps: 0, kbps: 0, lastFrame: 0,
     w: 0, h: 0, lastCmd: 0, cmds: 0, cmdHz: 0, subVideo: false, closed: false, authed: false,
     preBytes: 0, tokens: CMD_BURST, tokT: Date.now(),
+    sensorAvg: null, sensorAt: 0, sensorByFrame: new Map(),   // protocol 7.2 (camera clients)
   };
   clients.add(c);
   // no hello with a valid token within 5 s: closed (4401)
@@ -266,6 +321,18 @@ const ID_RE = /^[A-Za-z0-9_-]{1,15}$/;
 const safeId = (s, def) => (typeof s === 'string' && ID_RE.test(s)) ? s : def;
 const CMD_HZ_MAX = 100, CMD_BURST = 20;   // 6.4: per-client cmd rate cap (token bucket)
 const PRE_HELLO_MAX = 4096, AUTH_TIMEOUT_MS = 5000;
+const SENSOR_MAX_MS = 500;                 // 7.2: cap of the browser-measured capture->grab delay
+const PERC_HZ_MAX = 10, PERC_BURST = 3;    // 9: perception messages from a camera: at most 10 Hz
+const GPS_HZ_MAX = 5, GPS_BURST = 2;       // 9: GPS fixes from a camera: at most 5 Hz
+// per-client token bucket stored under c[key]; false = over the rate cap
+function rateOk(c, key, hz, burst) {
+  const t = Date.now(), b = c[key] || (c[key] = { tok: burst, t });
+  b.tok = Math.min(burst, b.tok + (t - b.t) * hz / 1000); b.t = t;
+  if (b.tok < 1) return false;
+  b.tok -= 1; return true;
+}
+const isNum = v => typeof v === 'number' && Number.isFinite(v);
+const nowMs = () => Date.now();
 
 // ---------------------------------------------------------------- browser messages
 function onMessage(c, op, payload) {
@@ -277,9 +344,9 @@ function onMessage(c, op, payload) {
   switch (m.type) {
     case 'hello': {
       if (c.authed) return;
-      if (!tokenOk(m.token)) { stats.ws_rej++; log('ws refused: bad token from', c.addr); closeClient(c, 4401); return; }
       const role = ['operator', 'camera', 'mission'].includes(m.role) ? m.role : null;
-      if (!role) return;
+      // protocol 7: the token must be the one of the role the client claims (a camera token cannot say it is an operator)
+      if (!role || !tokenOk(m.token, role)) { stats.ws_rej++; log('ws refused: bad token for role', String(m.role).slice(0, 12), 'from', c.addr); closeClient(c, 4401); return; }
       // 6.1: an id that is present but not [A-Za-z0-9_-]{1,15} is refused, never clipped
       if (m.id !== undefined && m.id !== null && !(typeof m.id === 'string' && ID_RE.test(m.id))) {
         stats.ws_rej++; log('ws refused: bad id from', c.addr);
@@ -348,10 +415,17 @@ function onMessage(c, op, payload) {
       // 4.2: only the controlling operator's glass-to-glass counts (or any operator while nobody controls)
       const ctl = lastTel && typeof lastTel.op === 'string' ? lastTel.op : '';
       if (ctl && ctl !== '-' && ctl !== c.id) { stats.g2g_rej++; return; }
-      const g = Math.round(num(m.g2g, 0, 60000, NaN));
+      let g = Math.round(num(m.g2g, 0, 60000, NaN));
       if (!Number.isFinite(g)) return;
       const fr = Math.round(num(m.frame, 0, 4294967295, 0));
       const cam = safeId(m.cam, 'cam');
+      // 7.2: add the camera-side capture->grab delay the camera page measured for exactly this frame (only ever increases g2g)
+      for (const o of clients) {
+        if (o.closed || o.role !== 'camera' || o.id !== cam) continue;
+        const sm = o.sensorByFrame.get(fr);
+        if (typeof sm === 'number' && Number.isFinite(sm) && sm > 0) { g = Math.min(60000, g + Math.round(Math.min(SENSOR_MAX_MS, sm))); stats.g2g_sensor++; }
+        break;
+      }
       const tvc = Math.round(num(m.tv, 0, 9007199254740991, 0)); // frame header tv (5.3)
       stats.g2g_fwd++;
       sendVideo(`G2G ${fr} ${g} ${cam} ${tvc}`);
@@ -370,6 +444,26 @@ function onMessage(c, op, payload) {
       if (/^[A-Za-z0-9_]{1,24}$/.test(k) && /^[A-Za-z0-9_.-]{1,24}$/.test(v)) sendLink(`INJECT ${k} ${v}`);
       break;
     }
+    case 'perc': {   // 9.1: perception cross-check of the camera page -> PERC line (camera role only)
+      if (c.role !== 'camera') return;
+      if (!rateOk(c, 'percB', PERC_HZ_MAX, PERC_BURST)) { stats.perc_rate++; return; }
+      const clear = m.d === -1;
+      if (!isNum(m.d) || !(clear || (m.d >= 0.5 && m.d <= 200)) || typeof m.label !== 'string' || !/^[a-z_]{1,15}$/.test(m.label)
+        || (!clear && m.label === 'none') || !isNum(m.conf) || m.conf < 0 || m.conf > 100) { stats.perc_rej++; return; }
+      stats.perc_fwd++;
+      // floor to 0.1 m: rounding may only ever make the distance shorter
+      sendLink(`PERC ${clear ? '-1' : (Math.floor(m.d * 10 + 1e-9) / 10).toFixed(1)} ${clear ? 'none' : m.label} ${Math.round(m.conf)}`);
+      break;
+    }
+    case 'gps': {    // 9.2: GPS fix of the camera page (real-car shadow mode) -> GPS line (camera role only)
+      if (c.role !== 'camera') return;
+      if (!rateOk(c, 'gpsB', GPS_HZ_MAX, GPS_BURST)) { stats.gps_rate++; return; }
+      if (!isNum(m.speed) || m.speed < 0 || m.speed > 150 || !isNum(m.lat) || Math.abs(m.lat) > 90 || !isNum(m.lon) || Math.abs(m.lon) > 180
+        || !isNum(m.acc) || m.acc < 0 || m.acc > 100000 || !isNum(m.hdg) || !(m.hdg === -1 || (m.hdg >= 0 && m.hdg <= 360))) { stats.gps_rej++; return; }
+      stats.gps_fwd++;
+      sendLink(`GPS ${m.speed.toFixed(2)} ${m.lat.toFixed(6)} ${m.lon.toFixed(6)} ${m.acc.toFixed(1)} ${m.hdg === -1 ? '-1' : m.hdg.toFixed(1)}`);
+      break;
+    }
     default: break;
   }
 }
@@ -383,6 +477,15 @@ function onBinary(c, buf) {
   try { h = JSON.parse(buf.toString('utf8', 4, 4 + hl)); } catch (_) { return; }
   c.frames++; c.bytes += buf.length; c.lastFrame = Date.now(); c.w = h.w | 0; c.h = h.h | 0;
   stats.frames_in++;
+  // protocol 7.2: optional capture->grab delay measured by the browser (requestVideoFrameCallback captureTime).
+  // Only a finite number counts, clamped to 0..500 ms; anything else is ignored (behaves as before).
+  if (typeof h.sensor_ms === 'number' && Number.isFinite(h.sensor_ms)) {
+    const sm = Math.min(SENSOR_MAX_MS, Math.max(0, h.sensor_ms));
+    c.sensorAvg = c.sensorAvg == null || nowMs() - c.sensorAt > 3000 ? sm : c.sensorAvg * 0.8 + sm * 0.2;
+    c.sensorAt = nowMs();
+    const fn = Number.isInteger(h.frame) ? h.frame : null;
+    if (fn !== null) { c.sensorByFrame.set(fn, sm); if (c.sensorByFrame.size > 256) c.sensorByFrame.delete(c.sensorByFrame.keys().next().value); }
+  }
   const out = frame(2, buf);
   impaired('video', () => {
     for (const o of clients) {
@@ -476,7 +579,7 @@ function releasePending(sock) {
 function makeTlsServer(name, port, onLine) {
   const st = chanState[name];
   const srv = tls.createServer({
-    ca: PKI.ca, cert: PKI.cert, key: PKI.key,
+    ca: PKI.ca, cert: PKI.cert, key: PKI.key, crl: PKI.crl,   // crl: undefined without pki/ca.crl (section 8)
     minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3',
     requestCert: true, rejectUnauthorized: true,
     handshakeTimeout: 5000,   // 6.4
@@ -539,7 +642,8 @@ function statusObj() {
   const now = Date.now();
   const cams = [], ops = [];
   for (const c of clients) {
-    if (c.role === 'camera') cams.push({ id: c.id, fps: +c.fps.toFixed(1), kbps: Math.round(c.kbps), w: c.w, h: c.h, age_ms: c.lastFrame ? now - c.lastFrame : null });
+    if (c.role === 'camera') cams.push({ id: c.id, fps: +c.fps.toFixed(1), kbps: Math.round(c.kbps), w: c.w, h: c.h, age_ms: c.lastFrame ? now - c.lastFrame : null,
+      sensor_ms: c.sensorAvg != null && now - c.sensorAt < 3000 ? +c.sensorAvg.toFixed(1) : null });
     else if (c.role === 'operator') ops.push({ id: c.id, cmd_hz: Math.round(c.cmdHz), age_ms: c.lastCmd ? now - c.lastCmd : null });
   }
   return {
@@ -547,6 +651,8 @@ function statusObj() {
     impair: Object.assign({}, impair), t: now,
     mission_count: [...clients].filter(c => c.role === 'mission').length,
     counters: Object.assign({}, stats), auth_rej: stats.auth_rej, key_ok: !!PKI, tls: tlsInfo,
+    // 7.2: camera sensor delay (capture -> grab, browser-measured); null when the browser does not expose captureTime
+    cam: (() => { const c0 = cams.find(x => x.sensor_ms != null) || cams[0]; return c0 ? { id: c0.id, sensor_ms: c0.sensor_ms } : { id: null, sensor_ms: null }; })(),
   };
 }
 function broadcastStatus() { broadcast(JSON.stringify(statusObj())); }
@@ -581,6 +687,20 @@ const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'application/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.webmanifest': 'application/manifest+json',
 };
+// Protocol 7.1: which role token opens which page / endpoint. Anything not listed here is not served.
+const PAGE_ROLES = { 'operator.html': ['operator'], 'camera.html': ['camera'], 'mission.html': ['mission'], 'road.html': ['mission'] };
+const API_ROLES = { '/api/status': ['mission', 'operator', 'admin'], '/api/events': ['mission', 'operator', 'admin'], '/api/report': ['mission', 'operator', 'admin'] };
+const ASSET_EXT = new Set(['.js', '.css', '.svg', '.png', '.ico', '.webmanifest']);   // public, hold no secrets
+// The launcher (index.html, /api/launcher) hands out every role token: loopback only, or the admin token.
+function launcherOk(req) {
+  const a = req.socket.remoteAddress || '';
+  const host = String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '');
+  // a reverse proxy / Cloudflare tunnel (scripts/tunnel.sh) on this machine connects from loopback too: its Host is the public name and it
+  // adds X-Forwarded-For / Cf-* headers; any of them makes the request "not the laptop" (the launcher then needs the admin token)
+  if (isLoopAddr(a) && !req.headers['x-forwarded-for'] && !req.headers.forwarded && !req.headers['cf-connecting-ip'] && !req.headers['cf-ray'] && (host === 'localhost' || host === '127.0.0.1' || host === '[::1]')) return true;
+  return tokenRole(reqToken(req)) === 'admin';
+}
+const deny = (res, why) => { res.writeHead(401, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' }); res.end(why); };
 function handler(req, res) {
   try {
     let u = decodeURIComponent((req.url || '/').split('?')[0]);
@@ -589,20 +709,27 @@ function handler(req, res) {
       res.end(JSON.stringify({ ips: lanIPs().map(i => i.ip), httpsPort: CFG.httpsPort, httpPort: CFG.httpPort, t: Date.now() }));
       return;
     }
-    if (u === '/api/status') {   // token-protected: used by scripts/preflight.sh
-      const k = new URL(req.url, 'http://x').searchParams.get('k') || req.headers['x-tether-token'] || '';
-      if (!tokenOk(String(k))) { res.writeHead(401, { 'Content-Type': 'text/plain' }); res.end('token required (?k=)'); return; }
+    if (API_ROLES[u]) {
+      const r = tokenRole(reqToken(req));
+      if (!r || !API_ROLES[u].includes(r)) { deny(res, 'a mission, operator or admin token is required (?k=)'); return; }
+    }
+    if (u === '/api/launcher') {
+      if (!launcherOk(req)) { deny(res, 'launcher: loopback only, or the admin token (?k=)'); return; }
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ operator: TOKENS.operator, camera: TOKENS.camera, mission: TOKENS.mission }));
+      return;
+    }
+    if (u === '/api/status') {   // used by scripts/preflight.sh
       const t = lastTel || {};
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(Object.assign(statusObj(), {
-        tel: lastTel ? { age_ms: Date.now() - (lastTelAt || 0), mode: t.mode, v_max: t.v_max, lat: t.lat, armed: t.armed, collisions: t.collisions } : null,
+        tel: lastTel ? { age_ms: Date.now() - (lastTelAt || 0), op: t.op, mode: t.mode, v_max: t.v_max, lat: t.lat, armed: t.armed, collisions: t.collisions } : null,
         map: !!lastMap, events: evts.length,
+        // protocol 9: what the vehicle last reported about the perception cross-check and shadow mode (null: none yet)
+        perc: t.perc ? Object.assign({ age_ms: Date.now() - (lastTelAt || 0) }, t.perc) : null,
+        shadow: t.shadow ? Object.assign({ age_ms: Date.now() - (lastTelAt || 0) }, t.shadow) : null,
       })));
       return;
-    }
-    if (u === '/api/events' || u === '/api/report') {
-      const k = new URL(req.url, 'http://x').searchParams.get('k') || req.headers['x-tether-token'] || '';
-      if (!tokenOk(String(k))) { res.writeHead(401, { 'Content-Type': 'text/plain' }); res.end('token required (?k=)'); return; }
     }
     if (u === '/api/events') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -620,7 +747,15 @@ function handler(req, res) {
     }
     if (u === '/') u = '/index.html';
     const fp = path.normalize(path.join(PUBLIC, u));
-    if (!fp.startsWith(PUBLIC + path.sep) && fp !== PUBLIC) { res.writeHead(403); res.end('forbidden'); return; }
+    if (!fp.startsWith(PUBLIC + path.sep)) { res.writeHead(403); res.end('forbidden'); return; }
+    // Whitelist on the normalised, lower-cased relative name: no case, "./", trailing-dot or ":stream" tricks reach a page unchecked.
+    const rel = path.relative(PUBLIC, fp).split(path.sep).join('/').toLowerCase();
+    const ext = path.extname(rel);
+    if (rel === 'index.html') { if (!launcherOk(req)) { deny(res, 'launcher: loopback only, or the admin token (?k=)'); return; } }
+    else if (PAGE_ROLES[rel]) {
+      const r = tokenRole(reqToken(req));
+      if (!r || !PAGE_ROLES[rel].includes(r)) { deny(res, `${rel}: the ${PAGE_ROLES[rel].join('/')} token is required (?k=)`); return; }
+    } else if (!ASSET_EXT.has(ext) || rel.includes(':') || rel.includes('/.')) { res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('not found'); return; }
     fs.readFile(fp, (err, data) => {
       if (err) { res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('not found'); return; }
       res.writeHead(200, { 'Content-Type': MIME[path.extname(fp)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
@@ -670,13 +805,14 @@ setTimeout(() => {
   for (const h of hosts) {
     console.log(`  [${(ips.find(i => i.ip === h) || { name: 'lo' }).name}]`);
     if (cert) {
-      console.log(`    operator (iPad)  https://${h}:${CFG.httpsPort}/operator.html?k=${TOKEN}`);
-      console.log(`    camera  (phone)  https://${h}:${CFG.httpsPort}/camera.html?k=${TOKEN}`);
-      console.log(`    mission (TV)     https://${h}:${CFG.httpsPort}/mission.html?k=${TOKEN}`);
-    } else console.log(`    http://${h}:${CFG.httpPort}/?k=${TOKEN}   (no HTTPS: phone camera and tilt need it)`);
+      console.log(`    operator (iPad)  https://${h}:${CFG.httpsPort}/operator.html?k=${TOKENS.operator}`);
+      console.log(`    camera  (phone)  https://${h}:${CFG.httpsPort}/camera.html?k=${TOKENS.camera}`);
+      console.log(`    mission (TV)     https://${h}:${CFG.httpsPort}/mission.html?k=${TOKENS.mission}   (road.html uses the same mission token)`);
+    } else console.log(`    no HTTPS: phone camera and tilt need it (put key.pem/cert.pem in station/certs/)`);
   }
-  console.log(`  laptop (no cert prompt)  http://localhost:${CFG.httpPort}/?k=${TOKEN}   (plain HTTP bound to ${CFG.httpBind} only; LAN devices use https)`);
-  console.log(`  session token: ${TOKEN}  (also in ${TOKEN_FILE}); every page needs ?k=<token>. Behind lan-proxy use https://<windows-ip>:9443/...?k=${TOKEN}`);
+  console.log(`  laptop launcher (loopback, no token)  http://localhost:${CFG.httpPort}/    (plain HTTP bound to ${CFG.httpBind} only; LAN devices use https)`);
+  console.log(`  role tokens in ${TOKENS_FILE} (operator, camera, mission, admin; one role each). Behind lan-proxy use https://<windows-ip>:9443/<page>?k=<that role's token>.`);
+  console.log(`  The launcher from another machine needs the admin token: https://<host>:${CFG.httpsPort}/?k=<admin> (it lists all role tokens; keep it private).`);
   console.log(L);
   console.log('  !! FIRST TIME ON EACH DEVICE: the certificate is self-signed.');
   console.log('  !! Open the https:// URL, tap "Advanced" -> "Proceed / Visit this website".');

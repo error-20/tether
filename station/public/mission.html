@@ -66,6 +66,10 @@ input[type=range]::-moz-range-thumb{width:1.5rem;height:1.5rem;border-radius:50%
 .presets .btn{font-size:.95rem;padding:.55rem .9rem;border-radius:.7rem}
 .btn.p-good{border-color:var(--green)} .btn.p-deg{border-color:var(--amber)} .btn.p-walk{border-color:#fb923c} .btn.p-cut{border-color:var(--red)}
 #walk{font-size:.85rem;color:#fdba74;min-height:1.1em;margin-top:.4rem}
+#percLine{margin-top:.6rem;font-size:1rem;color:var(--dim)} #percLine.tight{color:#fbbf24;font-weight:700} #percLine.ok{color:#6ee7a0}
+#shCard{flex:none;display:none} #shMap{width:100%;height:13rem;display:block;background:#0a0f18;border-radius:.6rem}
+.shTop{display:flex;align-items:center;gap:1rem;margin-bottom:.5rem} .shPill{font-size:1.5rem;font-weight:800;letter-spacing:.08em;padding:.15rem .9rem;border-radius:.6rem;color:#0a0f18;background:#8b93a7}
+.shKv{font-size:1rem;color:var(--dim);line-height:1.5} .shKv b{color:var(--txt);font-family:var(--mono);font-size:1.15rem}
 .sep{height:1px;background:var(--line);margin:.8rem 0}
 </style></head><body>
 <header>
@@ -114,6 +118,7 @@ input[type=range]::-moz-range-thumb{width:1.5rem;height:1.5rem;border-radius:50%
       <div class="db" id="dbCam"><span>camera</span><i><s></s></i><em>--</em></div>
       <div class="db" id="dbObs"><span>obstacle</span><i><s></s></i><em>--</em></div>
       <div class="db" id="dbFence"><span>fence</span><i><s></s></i><em>--</em></div>
+      <div id="percLine" title="Object detection on the camera phone: a cross-check that can only make the vehicle more cautious; monocular distance is approximate">perception: --</div>
       <div class="stop"><span>blind <b id="sBlind">--</b> m</span><span>+ braking <b id="sBrake">--</b> m</span><span>= stop <b id="sTot">--</b> m</span></div>
     </div>
     <div class="card" style="flex:1" id="mrmCard">
@@ -145,6 +150,15 @@ input[type=range]::-moz-range-thumb{width:1.5rem;height:1.5rem;border-radius:50%
         <button class="btn" id="bReset" title="INJECT reset 1: back to the start position (only at standstill)">Reset vehicle</button>
       </div>
     </div>
+    <div class="card" id="shCard">
+      <h3><span>Shadow mode (real car)</span><span style="letter-spacing:.06em;text-transform:none">Tether only watches, never actuates</span></h3>
+      <div class="shTop"><div class="shPill" id="shState">--</div>
+        <div class="shKv">real speed <b id="shV">--</b> km/h<br>Tether v_max <b id="shVmax">--</b> km/h</div>
+        <div class="shKv">would limit <b id="shLim">0</b><br>would stop <b id="shStop">0</b></div></div>
+      <div class="shKv" id="shWhy" style="min-height:1.5em;color:#fbbf24"></div>
+      <canvas id="shMap"></canvas>
+      <div class="scale"><span id="shScale">breadcrumb track</span><span><i style="color:#22c55e">&#9632;</i> ok <i style="color:#f59e0b">&#9632;</i> would limit <i style="color:#ef4444">&#9632;</i> would stop</span></div>
+    </div>
     <div class="card" style="flex:1;display:flex;flex-direction:column">
       <h3><span>Recorder events</span><span id="evCount" class="mono" style="letter-spacing:0">0</span></h3>
       <div id="log"></div>
@@ -158,6 +172,7 @@ const $ = id => document.getElementById(id);
 let tel = null, map = null, status = null, cov = null;
 const hist = [], trail = [];
 let evN = 0;
+const shTrack = [];   // shadow mode breadcrumbs: {lat, lon, st}
 
 // ---- canvases
 function fit(c) { const r = c.getBoundingClientRect(), d = Math.min(window.devicePixelRatio || 1, 2); const w = Math.round(r.width * d), h = Math.round(r.height * d); if (c.width !== w || c.height !== h) { c.width = w; c.height = h; } }
@@ -173,7 +188,7 @@ const conn = T.connect({ role: 'mission', id: 'tv', subscribeVideo: true, onBina
     if (!last || Math.hypot(m.x - last[0], m.y - last[1]) > 0.8) { trail.push([m.x, m.y]); if (trail.length > 500) trail.shift(); }
   },
   map: m => { map = m; }, cov: m => { cov = m; }, status: s => { status = s; syncImpair(s.impair); },
-  evt: addEvent } });
+  evt: e => { if (e.etype === 'SHADOW_START') shTrack.length = 0; addEvent(e); } } });
 
 // ---- camera PiP
 let pipBusy = false;
@@ -187,7 +202,7 @@ function onFrame(ab) {
 let pipLast = 0;
 
 // ---- events
-const EVCLS = { MRM_REQUEST: 'red', MRM_START: 'red', MRM_ESCALATED: 'red', MRM_COMPLETE: 'red', SAFE_STOP: 'red', MRM_RELEASED: 'green', OPERATOR_ARM: 'green', ENVELOPE_START: 'green', RECORDER_START: 'green', ARM_REJECTED: 'amber', HANDOVER_REJECTED: 'amber', ENVELOPE_INTERVENTION: 'amber', ENVELOPE_RELEASE: 'green', HANDOVER: 'blue', VEHICLE_RESET: 'blue', OPERATOR_DISARM: 'blue', CONFIG: 'blue' };
+const EVCLS = { MRM_REQUEST: 'red', MRM_START: 'red', MRM_ESCALATED: 'red', MRM_COMPLETE: 'red', SAFE_STOP: 'red', MRM_RELEASED: 'green', OPERATOR_ARM: 'green', ENVELOPE_START: 'green', RECORDER_START: 'green', ARM_REJECTED: 'amber', HANDOVER_REJECTED: 'amber', ENVELOPE_INTERVENTION: 'amber', ENVELOPE_RELEASE: 'green', PERCEPTION_TIGHTEN: 'amber', SHADOW_START: 'blue', SHADOW_WOULD_LIMIT: 'amber', SHADOW_WOULD_STOP: 'red', SHADOW_END: 'blue', HANDOVER: 'blue', VEHICLE_RESET: 'blue', OPERATOR_DISARM: 'blue', CONFIG: 'blue' };
 function addEvent(e) {
   const d = document.createElement('div'); d.className = 'ev ' + (EVCLS[e.etype] || '');
   d.innerHTML = '<span class="t"></span><span class="ty"></span><span class="h"></span>';
@@ -279,6 +294,35 @@ function drawCov(ctx, S, sc) {
   }
   lg.style.display = n ? 'block' : 'none'; if (n) $('covRange').textContent = Math.round(lo) + '-' + Math.round(hi) + ' ms, ' + n + ' cells';
 }
+// ---- shadow mode (protocol 9.2): breadcrumb track of the phone's GPS, equirectangular, no map tiles, coloured by Tether's verdict
+function shadowUpdate() {
+  const sh = tel && tel.shadow, card = $('shCard');
+  card.style.display = sh && sh.on ? 'block' : 'none';
+  if (!sh || !sh.on) return;
+  const si = T.shadowState(sh.state), pill = $('shState'); pill.textContent = si.label; pill.style.background = si.color; pill.style.color = sh.state === 'OK' ? '#04110a' : '#fff';
+  $('shV').textContent = T.kmh(sh.v).toFixed(0); $('shVmax').textContent = T.kmh(sh.v_max).toFixed(0);
+  $('shLim').textContent = sh.limit_n || 0; $('shStop').textContent = sh.stop_n || 0; $('shWhy').textContent = sh.state === 'OK' ? '' : (sh.reason || '');
+  if (Number.isFinite(sh.lat) && Number.isFinite(sh.lon) && (sh.lat !== 0 || sh.lon !== 0)) {
+    const l = shTrack[shTrack.length - 1];
+    if (!l || shDist(l, sh) > 3 || l.st !== sh.state) { shTrack.push({ lat: sh.lat, lon: sh.lon, st: sh.state }); if (shTrack.length > 3000) shTrack.shift(); }
+  }
+  drawShadowTrack();
+}
+function shDist(a, b) { const k = 111320, dy = (b.lat - a.lat) * k, dx = (b.lon - a.lon) * k * Math.cos(a.lat * Math.PI / 180); return Math.hypot(dx, dy); }
+function drawShadowTrack() {
+  const c = $('shMap'); fit(c); const x = c.getContext('2d'), W = c.width, H = c.height; x.clearRect(0, 0, W, H);
+  const pts = shTrack; if (!pts.length) { x.fillStyle = '#6b7690'; x.font = (H * 0.08) + 'px system-ui'; x.textAlign = 'center'; x.fillText('waiting for a GPS fix', W / 2, H / 2); return; }
+  let la0 = 90, la1 = -90, lo0 = 180, lo1 = -180;
+  for (const p of pts) { la0 = Math.min(la0, p.lat); la1 = Math.max(la1, p.lat); lo0 = Math.min(lo0, p.lon); lo1 = Math.max(lo1, p.lon); }
+  const mid = (la0 + la1) / 2, kx = 111320 * Math.cos(mid * Math.PI / 180), ky = 111320;
+  const wm = Math.max(30, (lo1 - lo0) * kx), hm = Math.max(30, (la1 - la0) * ky), pad = 14 * (H / 180);
+  const sc = Math.min((W - 2 * pad) / wm, (H - 2 * pad) / hm), cx = (lo0 + lo1) / 2, cy = (la0 + la1) / 2;
+  const P = p => [W / 2 + (p.lon - cx) * kx * sc, H / 2 - (p.lat - cy) * ky * sc];
+  x.lineWidth = Math.max(3, H / 45); x.lineCap = 'round'; x.lineJoin = 'round';
+  for (let i = 1; i < pts.length; i++) { const a = P(pts[i - 1]), b = P(pts[i]); x.strokeStyle = T.shadowState(pts[i].st).color; x.beginPath(); x.moveTo(a[0], a[1]); x.lineTo(b[0], b[1]); x.stroke(); }
+  const e = P(pts[pts.length - 1]); x.fillStyle = '#fff'; x.beginPath(); x.arc(e[0], e[1], x.lineWidth * 1.1, 0, 7); x.fill();
+  $('shScale').textContent = 'track ' + Math.round(wm) + ' x ' + Math.round(hm) + ' m, north up';
+}
 function bar(id, v, lim, max) { const el = $(id); el.querySelector('s').style.width = T.clamp((v || 0) / max * 100, 0, 100) + '%'; el.querySelector('em').textContent = v == null ? '--' : Math.round(v) + ' m'; el.classList.toggle('lim', !!lim); }
 function update() {
   const now = performance.now();
@@ -298,6 +342,8 @@ function update() {
   drawChart();
   if (!tel) return;
   const L = tel.lat || {}, mi = T.modeInfo(tel.mode);
+  { const pt = T.percText(tel.perc), pl = $('percLine'); pl.textContent = pt.txt; pl.className = pt.cls; }
+  shadowUpdate();
   const mm = $('mMode'); mm.textContent = mi.label; mm.style.background = mi.color; mm.style.color = (tel.mode === 'MRM' || tel.mode === 'SAFE_STOP') ? '#fff' : (tel.mode === 'DISARMED' ? '#0a0f18' : '#04110a'); mm.classList.toggle('flash', tel.mode === 'MRM');
   $('mSrc').textContent = 'SRC ' + (tel.src || '--'); $('mOp').textContent = 'OP ' + (tel.op || 'none');
   const fe = $('mFence'); fe.textContent = tel.in_fence ? 'INSIDE GEOFENCE' : 'OUTSIDE GEOFENCE'; fe.style.color = tel.in_fence ? '#6ee7a0' : '#ff8a80';

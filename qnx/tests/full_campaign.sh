@@ -20,7 +20,9 @@ grep -E 'secpolcompile|secpol.bin|REFUSED|passed|FAIL|OK:|exit' build/secpol-ver
 echo "### 3. impairment matrix ($RUNS runs per profile)"
 node "$ROOT/station/server.js" --http-port 8090 > build/station.log 2>&1 &
 ST=$!
-sleep 4
+# the station may take a while to start on WSL (it asks Windows for the LAN addresses)
+for i in $(seq 1 60); do curl -fsS -o /dev/null http://127.0.0.1:8090/api/info 2>/dev/null && break; sleep 1; done
+sleep 2
 node "$ROOT/tools/impairment-matrix.js" --url ws://localhost:8090/ws --runs "$RUNS" --seconds "$SECS" --quiet \
      --label "QNX OS 8.0 (QEMU/KVM), secure image: secpol enforced" \
      --out build/matrix-results.json --md "$ROOT/docs/RESULTS.md" > build/matrix.log 2>&1 || rc=1

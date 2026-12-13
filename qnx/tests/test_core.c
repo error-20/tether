@@ -143,14 +143,14 @@ static void test_vehicle_and_mrm(void)
     CHECK(s.v > 8 && s.v < 11, "accelerates (v=%.2f after 5 s)", s.v);
     double v0 = s.v, x0 = s.odo;
     int steps = 0;
-    while (s.v > 0.0 && steps < 2000) { tether_mrm_command(&p, &s, &a); tether_vehicle_step(&s, &a, &p, 0.01); steps++; }
+    while (s.v > 0.0 && steps < 2000) { tether_mrm_command(&p, NULL, &s, &a); tether_vehicle_step(&s, &a, &p, 0.01); steps++; }
     double dist = s.odo - x0, t = steps * 0.01;
     CHECK(s.v == 0.0, "MRM reaches standstill");
     CHECK(s.hazard, "hazards on during MRM");
     double expect = v0 * v0 / (2 * p.a_mrm);
     CHECK(dist < expect * 1.2 + 1.0 && dist > expect * 0.6, "MRM distance %.1f m (ideal %.1f)", dist, expect);
     CHECK(t < v0 / p.a_mrm + 0.6, "MRM time %.2f s", t);
-    for (int i = 0; i < 100; i++) { tether_mrm_command(&p, &s, &a); tether_vehicle_step(&s, &a, &p, 0.01); }
+    for (int i = 0; i < 100; i++) { tether_mrm_command(&p, NULL, &s, &a); tether_vehicle_step(&s, &a, &p, 0.01); }
     CHECK(s.v == 0.0, "holds at standstill");
 
     /* MRM on a curve: the car stays on the arc it was driving (the path the
@@ -163,7 +163,7 @@ static void test_vehicle_and_mrm(void)
     steps = 0;
     double worst = 0;
     while (s.v > 0.0 && steps < 2000) {
-        tether_mrm_command(&p, &s, &a); tether_vehicle_step(&s, &a, &p, 0.01); steps++;
+        tether_mrm_command(&p, NULL, &s, &a); tether_vehicle_step(&s, &a, &p, 0.01); steps++;
         if (fabs(s.steer - st0) > worst) worst = fabs(s.steer - st0);
     }
     CHECK(s.v == 0.0 && a.src == SRC_MRM && a.hazard, "MRM on a curve reaches standstill");
@@ -171,10 +171,78 @@ static void test_vehicle_and_mrm(void)
     CHECK(NEAR(s.hdg - h0, k * (s.odo - o0), 0.02), "MRM stop follows the arc (heading change %.3f, arc %.3f)", s.hdg - h0, k * (s.odo - o0));
     /* a wheel angle above the lateral-acceleration limit is brought down to it; non-finite state is safe */
     tether_vstate_t f = s; f.v = 20.0; f.steer = 0.5;
-    tether_mrm_command(&p, &f, &a);
+    tether_mrm_command(&p, NULL, &f, &a);
     CHECK(a.steer <= atan(4.0 * p.wheelbase / 400.0) + 1e-9 && a.steer > 0, "MRM steering respects the lateral limit at speed (%.4f)", a.steer);
-    f.steer = NAN; tether_mrm_command(&p, &f, &a);
+    f.steer = NAN; tether_mrm_command(&p, NULL, &f, &a);
     CHECK(a.steer == 0.0 && isfinite(a.accel), "MRM with non-finite steering state commands straight");
+    /* Stop in lane: MRM entered on the south straight just before the south-east
+     * corner (r = 40 m). The car follows the road round the corner at its
+     * lateral offset instead of running straight off it. */
+    {
+        tether_world_t e = w; e.n_obs = 0;
+        double worst_hold = 0, worst_lane = 0;
+        for (int mode = 0; mode < 2; mode++) {
+            tether_vehicle_init(&s, &e);
+            s.x = 105.0; s.y = -81.5; s.hdg = 0.0; s.v = 14.0; s.steer = 0.0;   /* 1.5 m right of the centreline */
+            int n = 0;
+            while (s.v > 0.0 && n++ < 2000) {
+                tether_mrm_command(&p, mode ? &e : NULL, &s, &a); tether_vehicle_step(&s, &a, &p, 0.01);
+                /* distance from the centreline: corner centre (110,-40) r 40 once past x = 110 */
+                double off = s.x <= 110.0 ? fabs(s.y + 80.0) : fabs(hypot(s.x - 110.0, s.y + 40.0) - 40.0);
+                if (mode) { if (off > worst_lane) worst_lane = off; } else if (off > worst_hold) worst_hold = off;
+            }
+        }
+        CHECK(worst_lane < e.road_width / 2, "MRM stop in lane: stays on the road through the corner (max %.2f m from the centreline)", worst_lane);
+        CHECK(worst_hold > e.road_width / 2, "without the lane reference the same stop leaves the road (%.2f m)", worst_hold);
+        /* in-lane stop on a straight keeps the lateral offset and straightens a swerve */
+        tether_vehicle_init(&s, &e);
+        s.x = -40.0; s.y = -78.5; s.hdg = 0.12; s.v = 12.0; s.steer = 0.05;
+        int n = 0;
+        while (s.v > 0.0 && n++ < 2000) { tether_mrm_command(&p, &e, &s, &a); tether_vehicle_step(&s, &a, &p, 0.01); }
+        CHECK(fabs(s.hdg) < 0.03 && fabs(s.y + 80.0) < e.road_width / 2, "MRM on a straight ends parallel to the road, on it (hdg %.3f, y %.2f)", s.hdg, s.y);
+        /* an obstacle in the lane path: fall back to the arc the car is on (the path the envelope checked) */
+        tether_world_t o = e; o.n_obs = 1; o.obs[0].x = 5.0; o.obs[0].y = -80.0; o.obs[0].r = 1.5;
+        tether_vehicle_init(&s, &o);
+        s.x = -10.0; s.y = -80.0; s.hdg = 0.0; s.v = 10.0; s.steer = 0.12;      /* already swerving left around it */
+        n = 0; bool hit = false;
+        while (s.v > 0.0 && n++ < 2000) { tether_mrm_command(&p, &o, &s, &a); tether_vehicle_step(&s, &a, &p, 0.01); if (tether_world_contact(&o, s.x, s.y, 1.0) >= 0) { hit = true; break; } }
+        CHECK(s.v == 0.0 && !hit, "MRM with a blocked lane path stops clear of the obstacle on the held arc");
+        /* off the road or across it: not a lane, hold the arc */
+        double k;
+        s.x = 0; s.y = 0; s.hdg = 0; s.v = 5;
+        CHECK(!tether_lane_curvature(&e, &p, &s, &k), "lane reference refused away from the road");
+        s.x = 0; s.y = -80; s.hdg = M_PI / 2;
+        CHECK(!tether_lane_curvature(&e, &p, &s, &k), "lane reference refused when heading across the road");
+        s.hdg = M_PI; CHECK(tether_lane_curvature(&e, &p, &s, &k) && fabs(k) < 1e-6, "lane reference works in both driving directions");
+    }
+}
+
+static void test_perception_and_shadow(void)
+{
+    tether_profile_t p; tether_world_t w; tether_vstate_t s; tether_env_out_t e, e0;
+    tether_profile_default(&p); tether_world_default(&w); w.n_obs = 0; tether_vehicle_init(&s, &w);
+    tether_envelope_compute(&p, &w, &s, 0.15, &e0);
+    e = e0;
+    CHECK(!tether_envelope_perception(&p, &e, -1.0) && e.v_max == e0.v_max, "perception 'path clear' changes nothing");
+    CHECK(!tether_envelope_perception(&p, &e, NAN) && !tether_envelope_perception(&p, &e, 1e6) && e.v_max == e0.v_max && e.d_free == e0.d_free,
+          "non-finite or far perception never loosens the envelope");
+    CHECK(tether_envelope_perception(&p, &e, 12.0) && e.v_max < e0.v_max && e.d_free < e0.d_free, "object at 12 m tightens (v_max %.2f -> %.2f)", e0.v_max, e.v_max);
+    CHECK(tether_stop_dist(e.v_max, 0.15, p.a_brake) <= 12.0 - 1.5 + 1e-6 || e.v_max <= 0.8 + 1e-9, "car can stop short of the detected object (%.2f m needed)", tether_stop_dist(e.v_max, 0.15, p.a_brake));
+    double v12 = e.v_max;
+    CHECK(!tether_envelope_perception(&p, &e, 30.0) && e.v_max == v12, "a later, farther detection does not loosen within the cycle");
+    e = e0; tether_envelope_perception(&p, &e, 0.5);
+    CHECK(e.v_max == 0.0, "object at the bumper: v_max 0 (%.2f)", e.v_max);
+
+    double vm;
+    CHECK(tether_shadow_eval(&p, 10.0, -1.0, 150.0, true, &vm) == SHADOW_OK && vm > 10.0, "shadow: 36 km/h at 150 ms is inside the envelope (v_max %.1f)", vm);
+    double vm_hi;
+    CHECK(tether_shadow_eval(&p, 20.0, -1.0, 450.0, true, &vm_hi) == SHADOW_LIMIT && vm_hi < vm, "shadow: 72 km/h at 450 ms would be limited (v_max %.1f)", vm_hi);
+    CHECK(vm_hi <= tether_regulatory_vmax(p.v_cap, 450.0) + 1e-9, "shadow respects the Annex 1 adapted speed");
+    CHECK(tether_shadow_eval(&p, 10.0, 8.0, 150.0, true, &vm) == SHADOW_LIMIT && vm < 10.0, "shadow: detected object at 8 m limits (v_max %.1f)", vm);
+    CHECK(tether_shadow_eval(&p, 10.0, -1.0, p.lat_mrm_ms + 50, true, &vm) == SHADOW_STOP && vm == 0.0, "shadow: latency above the MRM threshold would stop");
+    CHECK(tether_shadow_eval(&p, 10.0, -1.0, 150.0, false, &vm) == SHADOW_STOP, "shadow: unknown latency would stop");
+    CHECK(tether_shadow_eval(&p, 0.2, -1.0, 150.0, false, &vm) == SHADOW_OK, "shadow: a parked car is never 'stopped'");
+    CHECK(tether_shadow_eval(&p, NAN, -1.0, NAN, true, &vm) == SHADOW_OK && vm == 0.0, "shadow: non-finite input is safe");
 }
 
 static void test_closed_loop_latency_response(void)
@@ -456,6 +524,7 @@ int main(void)
     test_geometry();
     test_envelope_geofence();
     test_vehicle_and_mrm();
+    test_perception_and_shadow();
     test_closed_loop_latency_response();
     test_latency_window();
     test_anticipation();

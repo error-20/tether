@@ -19,18 +19,32 @@
   T.clamp = (v, a, b) => Math.min(b, Math.max(a, v));
   T.q = new URLSearchParams(location.search);
 
-  // ------------------------------------------------------------ session token (docs/PROTOCOL.md 4.4)
-  // The station prints URLs with ?k=<token>. Remember it, send it in hello, and keep it in links between pages.
+  // ------------------------------------------------------------ role tokens (docs/PROTOCOL.md 4.4, 7.1)
+  // Each page needs the token of ITS role (operator.html -> operator, camera.html -> camera, mission/road -> mission,
+  // the launcher index.html -> admin). The station prints URLs with ?k=<that token>. It is remembered per role, sent
+  // in hello, and added to links only for a page whose role token this browser already holds.
+  T.pageRole = function (path) {
+    const f = String(path || location.pathname).split('/').pop().toLowerCase();
+    return f === 'operator.html' ? 'operator' : f === 'camera.html' ? 'camera' : (f === 'mission.html' || f === 'road.html') ? 'mission' : (f === '' || f === 'index.html') ? 'admin' : null;
+  };
+  T.role = T.pageRole(location.pathname) || 'mission';
+  const tokKey = r => 'tetherToken_' + r;
+  T.tokenFor = function (r) {
+    try { return localStorage.getItem(tokKey(r)) || ''; } catch (e) { return ''; }
+  };
   T.token = (function () {
-    let k = T.q.get('k');
-    try { if (k) localStorage.tetherToken = k; else k = localStorage.tetherToken || ''; } catch (e) { k = k || ''; }
-    return k || '';
+    const k = T.q.get('k');
+    if (k) { try { localStorage.setItem(tokKey(T.role), k); } catch (e) { } return k; }
+    return T.tokenFor(T.role);
   })();
   T.withToken = function (href) {
-    if (!T.token || !href || /^[a-z][a-z0-9+.-]*:/i.test(href) || href.charAt(0) === '#') return href;
+    if (!href || /^[a-z][a-z0-9+.-]*:/i.test(href) || href.charAt(0) === '#') return href;
     if (/[?&]k=/.test(href)) return href;
     const h = href.indexOf('#'), base = h < 0 ? href : href.slice(0, h), frag = h < 0 ? '' : href.slice(h);
-    return base + (base.indexOf('?') < 0 ? '?' : '&') + 'k=' + encodeURIComponent(T.token) + frag;
+    const dest = T.pageRole(base.split('?')[0]);                    // null for /api/... and assets: this page's own token
+    const tok = (dest && dest !== T.role) ? T.tokenFor(dest) : T.token;
+    if (!tok) return href;
+    return base + (base.indexOf('?') < 0 ? '?' : '&') + 'k=' + encodeURIComponent(tok) + frag;
   };
   T.fixLinks = function () { for (const a of document.querySelectorAll('a[href]')) a.setAttribute('href', T.withToken(a.getAttribute('href'))); };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', T.fixLinks); else T.fixLinks();
@@ -66,7 +80,7 @@
       conn.ws = ws;
       ws.onopen = () => {
         conn.open = true; backoff = 400; syncCount = 0;
-        conn.send({ type: 'hello', role: opts.role, id: myId, token: T.token });
+        conn.send({ type: 'hello', role: opts.role, id: myId, token: opts.token || T.token });
         if (opts.subscribeVideo) conn.send({ type: 'subscribe', video: true });
         clearInterval(syncTimer);
         const tick = () => { doSync(); syncCount++; };
@@ -135,6 +149,18 @@
     const blind = v * tl, brake = v * v / (2 * T.A_BRAKE);
     return { blind, brake, total: blind + brake };
   };
+  // ------------------------------------------------------------ perception + shadow mode (docs/PROTOCOL.md section 9)
+  // TEL.perc = {on, d, label, tight}: a cross-check that can only make the vehicle more cautious (monocular distance: approximate).
+  T.percText = function (p) {
+    if (!p) return { txt: 'perception: n/a', cls: 'off' };
+    if (!p.on) return { txt: 'perception: off', cls: 'off' };
+    if (!(p.d >= 0)) return { txt: 'perception: clear', cls: 'ok' };
+    const w = (p.label || 'object').replace(/_/g, ' ') + ' ' + (+p.d).toFixed(1) + ' m';
+    return p.tight ? { txt: 'perception: ' + w + ' — tightening', cls: 'tight' } : { txt: 'perception: ' + w, cls: 'ok' };
+  };
+  // TEL.shadow = {on, v, v_max, state, limit_n, stop_n, lat, lon, reason}: a real car, Tether only watches (never actuates).
+  T.SHADOW_STATE = { OK: { label: 'OK', color: '#22c55e' }, LIMIT: { label: 'WOULD LIMIT', color: '#f59e0b' }, STOP: { label: 'WOULD STOP', color: '#ef4444' } };
+  T.shadowState = s => T.SHADOW_STATE[s] || { label: s || '--', color: '#8b93a7' };
   T.wakeLock = async function () { try { if (navigator.wakeLock) await navigator.wakeLock.request('screen'); } catch (e) { } };
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') T.wakeLock(); });
 

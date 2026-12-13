@@ -16,6 +16,11 @@ h1{margin:0;font-size:1.05rem;letter-spacing:.2em}
 #stats span:nth-child(odd){color:var(--dim)}
 #ctl{position:fixed;left:0;right:0;bottom:0;padding:.7rem .8rem max(.8rem,env(safe-area-inset-bottom));display:flex;gap:.6rem;justify-content:center;flex-wrap:wrap;background:linear-gradient(0deg,rgba(0,0,0,.85),transparent)}
 #ctl .btn{background:rgba(14,19,29,.9)} #ctl .btn.on{background:var(--amber);color:#201400}
+#ov{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
+#opts{position:fixed;right:.7rem;top:4.2rem;max-width:15rem;background:rgba(6,9,15,.72);border:1px solid rgba(255,255,255,.12);border-radius:.8rem;padding:.5rem .7rem;font-size:.78rem;line-height:1.5;color:var(--dim)}
+#opts label{display:flex;justify-content:space-between;align-items:center;gap:.5rem} #opts input{width:4.2rem;background:#0e131d;color:#fff;border:1px solid rgba(255,255,255,.2);border-radius:.4rem;padding:.1rem .3rem;font-size:.8rem}
+#opts .note{margin-top:.3rem;font-size:.7rem;color:var(--dim2)}
+.bad{color:#ff8a80} .ok{color:#6ee7a0}
 #msg{position:fixed;left:50%;top:45%;transform:translateX(-50%);text-align:center;padding:1rem 1.4rem;border-radius:1rem;background:rgba(0,0,0,.8);border:1px solid var(--line);max-width:90vw;display:none;line-height:1.5}
 #start{position:fixed;inset:0;background:radial-gradient(900px 500px at 50% 30%,#16223a,#05070b);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1rem;z-index:5;text-align:center;padding:1.5rem}
 #start h2{margin:0;font-size:2rem;letter-spacing:.2em} #start p{color:var(--dim);max-width:30rem;line-height:1.5;margin:0}
@@ -24,20 +29,32 @@ h1{margin:0;font-size:1.05rem;letter-spacing:.2em}
 <video id="preview" playsinline muted autoplay></video>
 <canvas id="cv" width="640" height="360" style="display:none"></canvas>
 <canvas id="synth" width="640" height="360" style="position:fixed;inset:0;width:100%;height:100%;object-fit:cover;display:none"></canvas>
+<canvas id="ov"></canvas>
 <div id="bar"><h1>TETHER CAMERA</h1><span class="chip" id="cid">--</span><span class="chip" id="cstat">connecting</span></div>
 <div id="stats" class="mono">
   <span>frames/s</span><span id="sFps">0</span><span>bitrate</span><span id="sKbps">0 kbps</span><span>frame</span><span id="sFrame">0</span>
   <span>skipped</span><span id="sSkip">0</span><span>clock offset</span><span id="sOff">--</span><span>ws RTT</span><span id="sRtt">--</span><span>source</span><span id="sSrc">--</span>
+  <span>sensor delay</span><span id="sSens">n/a</span>
+  <span>perception</span><span id="pStat">off</span><span>nearest</span><span id="pNear">--</span>
+  <span>shadow GPS</span><span id="gStat">off</span>
+</div>
+<div id="opts">
+  <label title="Vertical field of view of this camera in degrees; empty = automatic (69 deg across the long side of the video, i.e. about 42 deg for 16:9)">vert. FOV &deg;<input id="iVfov" type="number" min="10" max="150" step="1" placeholder="auto"></label>
+  <label title="Width of the central corridor in percent of the frame: objects overlapping it count as in the path">path corridor %<input id="iCorr" type="number" min="5" max="100" step="1" value="34"></label>
+  <div class="note">Perception is a cross-check: it can only make Tether more cautious. Monocular distance is approximate.</div>
 </div>
 <div id="ctl">
   <button class="btn" id="bFlip">Flip camera</button>
   <button class="btn" id="bSynth">Synthetic camera: OFF</button>
   <button class="btn" id="bPause">Pause</button>
+  <button class="btn" id="bPerc" title="Object detection on this phone's frames (TensorFlow.js + COCO-SSD, loaded from a CDN on first use)">Perception: OFF</button>
+  <button class="btn" id="bShadow" title="This phone rides in a real car driven by a human; Tether only watches and never actuates">Shadow mode (real car): OFF</button>
 </div>
 <div id="msg"></div>
 <div id="start"><h2>CAMERA</h2><p>This device becomes the vehicle's eye. It streams timestamped JPEG frames to the operator. Needs HTTPS (accept the certificate) and camera permission.</p>
   <button class="btn primary" id="go">Start streaming</button><button class="btn" id="goSynth">Use synthetic camera (laptop)</button></div>
 <script src="common.js"></script>
+<script src="perception.js"></script>
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
@@ -47,6 +64,22 @@ const W = 640, H = 360, FPS = +(T.q.get('fps') || 20), QUALITY = +(T.q.get('q') 
 const video = $('preview'), cv = $('cv'), cctx = cv.getContext('2d'), syn = $('synth'), sctx = syn.getContext('2d');
 let stream = null, facing = 'environment', synthetic = false, paused = false, frameNo = 0, skipped = 0, sentBytes = 0, sentFrames = 0, started = false, encoding = false;
 let tel = null, map = null;
+// Sensor delay (docs/PROTOCOL.md 7.2): requestVideoFrameCallback metadata.captureTime is a DOMHighResTimeStamp on the performance.now()
+// clock (the time the camera captured the frame) where the browser provides it (Chrome/Edge, local camera). presentationTime is NOT used:
+// it is the time of submission to the compositor, after capture; mediaTime is on the media timeline, not this clock. Safari (no captureTime)
+// and the synthetic camera send nothing and behave exactly as before. A value is used only if it is plausible (0..SENSOR_MAX ms before now).
+const SENSOR_MAX = 500;
+let lastCap = null, sensorMs = null, sensorAt = 0;
+function armVfc() {
+  if (!('requestVideoFrameCallback' in HTMLVideoElement.prototype)) return;
+  const cb = (now, md) => {
+    const ct = md && md.captureTime;
+    lastCap = (typeof ct === 'number' && isFinite(ct) && now - ct >= -1 && now - ct <= 1000) ? { t: ct, at: now } : null;
+    video.requestVideoFrameCallback(cb);
+  };
+  video.requestVideoFrameCallback(cb);
+}
+armVfc();
 const conn = T.connect({ role: 'camera', id: CAM_ID, on: {
   tel: m => { tel = m; }, map: m => { map = m; },
   open: () => { $('cstat').textContent = 'connected'; }, close: () => { $('cstat').textContent = 'reconnecting'; } } });
@@ -74,6 +107,8 @@ async function begin(syntheticMode) {
   if (syntheticMode) setSynthetic(true);
   else { const ok = await startCam(); if (!ok) setSynthetic(true); else setSynthetic(false); }
   if (!started) { started = true; capture(); }
+  if (T.q.get('perc') === '1' && !percOn) setPerception(true);
+  if (T.q.get('shadow') === '1' && !shadowOn) setShadow(true);
 }
 $('go').onclick = () => begin(false); $('goSynth').onclick = () => begin(true);
 $('bFlip').onclick = async () => { facing = facing === 'environment' ? 'user' : 'environment'; if (!synthetic) { await startCam(); $('sSrc').textContent = 'camera ' + facing; } };
@@ -97,13 +132,19 @@ function capture() {
       cctx.drawImage(video, (W - dw) / 2, (H - dh) / 2, dw, dh);
     }
     const tcap = Math.round(conn.now()), fr = ++frameNo; encoding = true;
+    // capture -> grab delay of the frame just drawn (camera only; null when the browser does not expose captureTime)
+    let sens = null; const gnow = performance.now();
+    if (!synthetic && lastCap && gnow - lastCap.at < SENSOR_MAX) sens = Math.min(SENSOR_MAX, Math.max(0, Math.round((gnow - lastCap.t) * 10) / 10));
+    if (sens != null) { sensorMs = sens; sensorAt = gnow; }
     cv.toBlob(b => {
       encoding = false;
       if (!b) return;
       if (conn.buffered() > 200 * 1024) { skipped++; return; }
       // tv = newest vehicle TEL.tv this page has received (PROTOCOL 5.3): the car times camera -> operator -> car with it
       const tvc = tel && Number.isFinite(tel.tv) ? Math.round(tel.tv) : 0;
-      const blob = T.buildFrame({ frame: fr, t_cap: tcap, tv: tvc, cam: CAM_ID, w: W, h: H }, b);
+      const hdr = { frame: fr, t_cap: tcap, tv: tvc, cam: CAM_ID, w: W, h: H };
+      if (sens != null) hdr.sensor_ms = sens;   // optional field (PROTOCOL 7.2); absent = unknown
+      const blob = T.buildFrame(hdr, b);
       if (conn.sendBin(blob)) { sentBytes += b.size + 80; sentFrames++; }
     }, 'image/jpeg', QUALITY);
   }
@@ -114,8 +155,140 @@ setInterval(() => {
   const n = performance.now(), dt = (n - lastS) / 1000; lastS = n;
   $('sFps').textContent = (sentFrames / dt).toFixed(1); $('sKbps').textContent = Math.round(sentBytes * 8 / 1000 / dt) + ' kbps';
   sentFrames = 0; sentBytes = 0;
+  $('sSens').textContent = sensorMs != null && n - sensorAt < 3000 ? sensorMs.toFixed(0) + ' ms' : (synthetic ? 'n/a (synthetic)' : 'n/a (browser)');
   $('sFrame').textContent = frameNo; $('sSkip').textContent = skipped;
   $('sOff').textContent = conn.synced ? conn.skew().toFixed(0) + ' ms' : 'syncing'; $('sRtt').textContent = conn.rtt == null ? '--' : conn.rtt.toFixed(0) + ' ms';
 }, 1000);
+// ---------------------------------------------------------------- perception cross-check (docs/PROTOCOL.md 9.1)
+// Optional and OFF by default. TensorFlow.js + COCO-SSD (lite_mobilenet_v2) are loaded from the jsDelivr CDN only when the user
+// turns it on; if that fails the page carries on exactly as before and says "perception unavailable". Inference runs in its own
+// loop (target 5 Hz, one inference at a time), never in the capture loop. The result is a cross-check that the vehicle can only
+// use to tighten its free distance. Monocular distance d = f_px * H_real / h_px is approximate (see perception.js).
+const PERC_PERIOD = 1000 / Math.min(8, Math.max(2, +(T.q.get('perchz') || 5) || 5));   // ?perchz= inference rate, 2..8 Hz (default 5); the vehicle wants >= 2 Hz
+let percOn = false, percState = 'off', percModel = null, percLooping = false, percErr = 0, percHz = 0, percCount = 0, percT0 = performance.now(), percLast = null;
+const percSm = typeof TP !== 'undefined' ? TP.Smoother(3) : null, ov = $('ov'), octx = ov.getContext('2d');
+if (T.q.get('vfov')) $('iVfov').value = T.q.get('vfov');
+if (T.q.get('corridor')) $('iCorr').value = T.q.get('corridor');
+function percSettings() {
+  const v = parseFloat($('iVfov').value), c = parseFloat($('iCorr').value);
+  return { vfov: (v >= 10 && v <= 150) ? v : null, corridor: (c >= 5 && c <= 100 ? c : 34) / 100 };
+}
+function percUi() {
+  const b = $('bPerc'), st = $('pStat');
+  b.textContent = 'Perception: ' + (percOn ? (percState === 'loading' ? 'LOADING' : 'ON') : 'OFF'); b.classList.toggle('on', percOn);
+  st.className = percState === 'unavailable' ? 'bad' : percState === 'ready' ? 'ok' : '';
+  st.textContent = percState === 'ready' ? 'on ' + percHz.toFixed(1) + ' Hz' + (percHz < 2 ? ' (slow)' : '') : percState === 'loading' ? 'loading model...' : percState === 'unavailable' ? 'perception unavailable' : 'off';
+  const n = $('pNear');
+  n.textContent = percState !== 'ready' ? '--' : percLast ? percLast.label.replace(/_/g, ' ') + ' ' + percLast.d.toFixed(1) + ' m (' + percLast.conf + '%)' : 'clear';
+}
+async function setPerception(on) {
+  if (on && !percSm) { percState = 'unavailable'; percUi(); return; }   // perception.js did not load: the page works as before
+  percOn = on; percErr = 0; if (percSm) percSm.reset(); percLast = null; clearOv();
+  if (!on) { percState = 'off'; percUi(); return; }
+  percState = 'loading'; percUi();
+  try { percModel = percModel || await TP.load(); }
+  catch (e) { console.warn('perception unavailable:', e && e.message); percModel = null; percOn = false; percState = 'unavailable'; percUi(); return; }
+  if (!percOn) return;   // switched off while the model was loading
+  percState = 'ready'; percUi();
+  if (!percLooping) percLoop();
+}
+async function percLoop() {
+  percLooping = true;
+  while (percOn && percModel) {
+    const t0 = performance.now();
+    await percOnce();
+    await new Promise(r => setTimeout(r, Math.max(10, PERC_PERIOD - (performance.now() - t0))));   // never two inferences at once
+  }
+  percLooping = false;
+}
+function sizeOv() { if (ov.width !== innerWidth || ov.height !== innerHeight) { ov.width = innerWidth; ov.height = innerHeight; } }
+function clearOv() { sizeOv(); octx.clearRect(0, 0, ov.width, ov.height); }
+async function percOnce() {
+  const src = synthetic ? cv : video;
+  if (!synthetic && (!stream || video.readyState < 2 || !video.videoWidth)) { clearOv(); return; }   // no picture, no result
+  const W = synthetic ? cv.width : video.videoWidth, H = synthetic ? cv.height : video.videoHeight;
+  // capture has priority: do not start GPU work while a JPEG is being encoded (up to 150 ms of waiting)
+  for (let i = 0; i < 30 && encoding; i++) await new Promise(r => setTimeout(r, 5));
+  let preds;
+  try { preds = await percModel.detect(src, 10, 0.4); percErr = 0; }
+  catch (e) { if (++percErr >= 5) { percOn = false; percState = 'unavailable'; percUi(); clearOv(); } return; }
+  if (!percOn) return;
+  const o = percSettings(), vfov = o.vfov || TP.autoVfov(W, H);
+  const hit = TP.nearestInPath(preds, W, H, { vfov, corridor: o.corridor });
+  percLast = percSm.push(hit);
+  percCount++;
+  if (conn.open) {
+    if (percLast) conn.send({ type: 'perc', d: +percLast.d.toFixed(1), label: percLast.label, conf: percLast.conf });
+    else conn.send({ type: 'perc', d: -1, label: 'none', conf: 0 });   // detector running, path clear
+  }
+  drawOv(preds, hit, W, H, o);
+  percUi();
+}
+function drawOv(preds, hit, W, H, o) {
+  sizeOv(); const cw = ov.width, ch = ov.height; octx.clearRect(0, 0, cw, ch);
+  // the preview is object-fit: cover (camera) or stretched (synthetic canvas); map video pixels to screen pixels the same way
+  const sx = synthetic ? cw / W : Math.max(cw / W, ch / H), sy = synthetic ? ch / H : sx, ox = synthetic ? 0 : (cw - W * sx) / 2, oy = synthetic ? 0 : (ch - H * sy) / 2;
+  const X = x => ox + x * sx, Y = y => oy + y * sy;
+  octx.setLineDash([8, 6]); octx.strokeStyle = 'rgba(255,255,255,.5)'; octx.lineWidth = 1.5;
+  for (const f of [0.5 - o.corridor / 2, 0.5 + o.corridor / 2]) { octx.beginPath(); octx.moveTo(X(W * f), 0); octx.lineTo(X(W * f), ch); octx.stroke(); }
+  octx.setLineDash([]); octx.font = '600 14px system-ui';
+  for (const p of preds) {
+    if (!p.bbox) continue;
+    const b = p.bbox, near = hit && hit.box === b;
+    octx.strokeStyle = near ? '#ff5a4d' : 'rgba(190,200,220,.7)'; octx.lineWidth = near ? 4 : 1.5;
+    octx.strokeRect(X(b[0]), Y(b[1]), b[2] * sx, b[3] * sy);
+    const tag = near ? hit.label.replace(/_/g, ' ') + ' ' + hit.d.toFixed(1) + ' m' + (hit.trunc ? ' (cut off)' : '') : p.class + ' ' + Math.round(p.score * 100) + '%';
+    octx.fillStyle = near ? '#ff5a4d' : 'rgba(190,200,220,.9)'; octx.fillText(tag, X(b[0]) + 3, Math.max(14, Y(b[1]) - 5));
+  }
+  if (percLast && !hit) { octx.fillStyle = '#fbbf24'; octx.fillText('holding ' + percLast.label + ' ' + percLast.d.toFixed(1) + ' m (smoothing: min of last 3)', 12, ch - 150); }
+}
+$('bPerc').onclick = () => setPerception(!percOn);
+// results per second, also refreshed when nothing is detected
+setInterval(() => { const n = performance.now(); percHz = percCount * 1000 / (n - percT0); percCount = 0; percT0 = n; if (percOn) percUi(); }, 1000);
+
+// ---------------------------------------------------------------- shadow mode (docs/PROTOCOL.md 9.2)
+// The phone rides in a REAL car that a human drives. Tether never actuates; it receives the phone's GPS speed and says what it
+// WOULD have done (OK / would limit / would stop). Speed is coords.speed; when the browser gives none it is derived from two
+// successive good fixes (accuracy <= 50 m, distance by haversine). Poor fixes (> 50 m) are still reported (with the native speed,
+// or the last good speed for up to 5 s) but are never used to derive a speed. Keep this page in the foreground with the screen on.
+let shadowOn = false, watchId = null, prevFix = null, lastSpeed = null, lastSpeedAt = 0, lastGpsSent = 0, gpsAcc = null, gpsSpd = null, gpsSrc = '';
+function haversine(a1, o1, a2, o2) {
+  const R = 6371000, r = Math.PI / 180, dA = (a2 - a1) * r, dO = (o2 - o1) * r;
+  const h = Math.sin(dA / 2) ** 2 + Math.cos(a1 * r) * Math.cos(a2 * r) * Math.sin(dO / 2) ** 2;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+function gpsUi(txt, cls) { const g = $('gStat'); g.textContent = txt; g.className = cls || ''; $('bShadow').textContent = 'Shadow mode (real car): ' + (shadowOn ? 'ON' : 'OFF'); $('bShadow').classList.toggle('on', shadowOn); }
+function setShadow(on) {
+  if (!on) { if (watchId != null) navigator.geolocation.clearWatch(watchId); watchId = null; shadowOn = false; prevFix = null; lastSpeed = null; gpsUi('off'); return; }
+  if (!navigator.geolocation) { gpsUi('no geolocation here', 'bad'); return; }
+  shadowOn = true; gpsUi('waiting for a GPS fix...');
+  watchId = navigator.geolocation.watchPosition(onFix, e => {
+    if (e.code === 1) { setShadow(false); gpsUi('permission denied', 'bad'); } else gpsUi('no fix: ' + (e.message || e.code), 'bad');
+  }, { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 });
+}
+function onFix(pos) {
+  if (!shadowOn) return;
+  const c = pos.coords, t = pos.timestamp || Date.now(), nowP = performance.now();
+  const acc = Number.isFinite(c.accuracy) ? c.accuracy : 9999, good = acc <= 50;
+  let speed = null, src = '';
+  if (typeof c.speed === 'number' && Number.isFinite(c.speed) && c.speed >= 0) { speed = c.speed; src = 'gps'; }
+  else if (good && prevFix && t - prevFix.t >= 300 && t - prevFix.t <= 5000) {
+    const dist = haversine(prevFix.lat, prevFix.lon, c.latitude, c.longitude);
+    speed = dist < 0.5 * acc ? 0 : dist / ((t - prevFix.t) / 1000);   // a move inside the position noise is not a speed
+    src = 'derived';
+  }
+  if (good) prevFix = { lat: c.latitude, lon: c.longitude, t };
+  if (speed != null && speed > 100) speed = null;   // not a road speed: a jump, not a measurement
+  if (speed != null) { lastSpeed = speed; lastSpeedAt = nowP; }
+  else if (lastSpeed != null && nowP - lastSpeedAt < 5000) { speed = lastSpeed; src = 'held'; }
+  gpsAcc = acc; gpsSpd = speed; gpsSrc = src;
+  if (speed == null) { gpsUi('no speed yet (' + acc.toFixed(0) + ' m)', 'bad'); return; }
+  gpsUi((speed * 3.6).toFixed(0) + ' km/h ±' + acc.toFixed(0) + ' m (' + src + ')' + (good ? '' : ' POOR'), good ? 'ok' : 'bad');
+  if (nowP - lastGpsSent < 200 || !conn.open) return;   // at most 5 Hz
+  lastGpsSent = nowP;
+  const hd = (typeof c.heading === 'number' && Number.isFinite(c.heading)) ? ((c.heading % 360) + 360) % 360 : -1;
+  conn.send({ type: 'gps', speed: +speed.toFixed(2), lat: +c.latitude.toFixed(6), lon: +c.longitude.toFixed(6), acc: +acc.toFixed(1), hdg: hd < 0 ? -1 : +hd.toFixed(1) });
+}
+$('bShadow').onclick = () => setShadow(!shadowOn);
 if (T.q.get('auto') === 'synth') begin(true);
 </script></body></html>

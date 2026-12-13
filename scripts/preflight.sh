@@ -67,10 +67,12 @@ else
 fi
 
 hdr "Station"
-TOKEN=$(cat "$ROOT/station/.token" 2> /dev/null)
+# role tokens (docs/PROTOCOL.md 7.1): station/.tokens = {operator,camera,mission,admin}; status needs mission or operator
+tk() { sed -n "s/.*\"$1\": *\"\([0-9a-f]*\)\".*/\1/p" "$ROOT/station/.tokens" 2> /dev/null | head -1; }
+T_OP=$(tk operator); T_CAM=$(tk camera); TOKEN=$(tk mission)
 if curl -s -m 2 -o /dev/null "http://localhost:$HTTP_PORT/"; then ok "station up on :$HTTP_PORT"
 else bad "station not running on :$HTTP_PORT (scripts/tether.sh up)"; fi
-[ -n "$TOKEN" ] && ok "session token present (station/.token)" || bad "no station/.token (start the station)"
+[ -n "$TOKEN" ] && ok "role tokens present (station/.tokens)" || bad "no station/.tokens (start the station)"
 ST=$(curl -s -m 3 "http://localhost:$HTTP_PORT/api/status?k=$TOKEN" 2> /dev/null)
 if echo "$ST" | grep -q '"type":"status"'; then
   py() { python3 -c "import json,sys; s=json.load(sys.stdin); print($1)" <<< "$ST" 2> /dev/null; }
@@ -83,9 +85,9 @@ if echo "$ST" | grep -q '"type":"status"'; then
   lat=$(py "((s.get('tel') or {}).get('lat') or {}).get('total')")
   [ -n "$lat" ] && [ "$lat" != None ] && { awk -v l="$lat" 'BEGIN{exit !(l < 400)}' && ok "latency total $lat ms" || warn "latency total $lat ms (high before the take: check Wi-Fi)"; }
   ncam=$(py "len(s.get('cameras') or [])"); nop=$(py "len(s.get('operators') or [])"); nmis=$(py "s.get('mission_count', 0)")
-  [ "${ncam:-0}" -ge 1 ] && ok "camera connected: $(py "', '.join(c['id']+' '+str(c.get('fps'))+' fps' for c in s['cameras'])")" || warn "no camera connected (phone: camera.html?k=...)"
-  [ "${nop:-0}" -ge 1 ] && ok "operator connected: $(py "', '.join(o['id'] for o in s['operators'])")" || warn "no operator connected (iPad: operator.html?k=...)"
-  [ "${nmis:-0}" -ge 1 ] && ok "mission view connected ($nmis)" || warn "no mission view connected (TV: mission.html?k=...)"
+  [ "${ncam:-0}" -ge 1 ] && ok "camera connected: $(py "', '.join(c['id']+' '+str(c.get('fps'))+' fps' for c in s['cameras'])")" || warn "no camera connected (phone: camera.html?k=<camera token>)"
+  [ "${nop:-0}" -ge 1 ] && ok "operator connected: $(py "', '.join(o['id'] for o in s['operators'])")" || warn "no operator connected (iPad: operator.html?k=<operator token>)"
+  [ "${nmis:-0}" -ge 1 ] && ok "mission view connected ($nmis)" || warn "no mission view connected (TV: mission.html?k=<mission token>)"
 else
   bad "station /api/status not reachable with the token"
 fi
@@ -95,7 +97,7 @@ if command -v powershell.exe > /dev/null; then
   lp=$(powershell.exe -NoProfile -Command "if (Get-NetTCPConnection -LocalPort 9443 -State Listen -ErrorAction SilentlyContinue) { 'yes' } else { 'no' }" 2> /dev/null | tr -d '\r')
   [ "$lp" = yes ] && ok "LAN proxy listening on Windows :9443" || warn "LAN proxy not running: on Windows run 'node station/lan-proxy.js' (needed for phone/iPad)"
   ip=$(powershell.exe -NoProfile -Command "(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { \$_.InterfaceAlias -notmatch 'vEthernet|Loopback|WSL' -and \$_.IPAddress -notlike '169.254*' } | Select-Object -First 1).IPAddress" 2> /dev/null | tr -d '\r')
-  [ -n "$ip" ] && [ -n "$TOKEN" ] && printf '        phone:  https://%s:9443/camera.html?k=%s\n        iPad:   https://%s:9443/operator.html?k=%s\n        TV:     https://%s:9443/mission.html?k=%s\n' "$ip" "$TOKEN" "$ip" "$TOKEN" "$ip" "$TOKEN"
+  [ -n "$ip" ] && [ -n "$TOKEN" ] && printf '        phone:  https://%s:9443/camera.html?k=%s\n        iPad:   https://%s:9443/operator.html?k=%s\n        TV:     https://%s:9443/mission.html?k=%s\n' "$ip" "$T_CAM" "$ip" "$T_OP" "$ip" "$TOKEN"
 else
   warn "not running under WSL: cannot check the Windows LAN proxy"
 fi

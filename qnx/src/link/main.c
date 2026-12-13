@@ -120,7 +120,10 @@ static void send_tel(int fd, const tether_status_t *s)
         "\"d_free\":%.1f,\"d_cam\":%.1f,\"d_obs\":%.1f,\"d_fence\":%.1f,"
         "\"clamp\":%s,\"in_fence\":%s,\"op\":\"%s\",\"cmd_age\":%.0f,\"armed\":%s,"
         "\"mrm_reason\":\"%s\",\"seq\":%u,\"odo\":%.1f,\"a_brake\":%.2f,\"collisions\":%u,"
-        "\"tv\":%llu,\"lat_sum\":%.0f,\"lat_alert\":%s,\"v_adapt\":%.3f,\"tls_rej\":%u,\"tls\":\"%s\",\"bad_in\":%u}",
+        "\"tv\":%llu,\"lat_sum\":%.0f,\"lat_alert\":%s,\"v_adapt\":%.3f,\"tls_rej\":%u,\"tls\":\"%s\",\"bad_in\":%u,"
+        "\"perc\":{\"on\":%s,\"d\":%.1f,\"label\":\"%s\",\"tight\":%s},"
+        "\"shadow\":{\"on\":%s,\"v\":%.2f,\"v_max\":%.2f,\"state\":\"%s\",\"limit_n\":%u,\"stop_n\":%u,"
+        "\"lat\":%.6f,\"lon\":%.6f,\"reason\":\"%s\"}}",
         (unsigned long long)s->t_ms, FIN(s->veh.x), FIN(s->veh.y), FIN(s->veh.hdg), FIN(s->veh.v), FIN(s->veh.a),
         FIN(s->veh.steer), FIN(s->env.v_max), FIN(s->env.v_cap), tether_mode_name((tether_mode_t)s->mode),
         tether_src_name((tether_src_t)s->veh.src), s->veh.hazard ? "true" : "false",
@@ -136,7 +139,11 @@ static void send_tel(int fd, const tether_status_t *s)
         s->armed ? "true" : "false", tether_mrm_reason_name((tether_mrm_reason_t)s->mrm_reason),
         s->tick, FIN(s->veh.odo), P.a_brake, s->collisions,
         (unsigned long long)(tether_now_ns() / 1000000ull), FIN(s->lat_sum_ms), s->lat_sum_ms > 200.0 ? "true" : "false",
-        FIN(s->v_adapt), tls_chan_failures(g_tc), tls_chan_info(g_tc), g_bad_input);
+        FIN(s->v_adapt), tls_chan_failures(g_tc), tls_chan_info(g_tc), g_bad_input,
+        s->perc_on ? "true" : "false", FIN(s->perc_d), s->perc_label, s->perc_tight ? "true" : "false",
+        s->shadow_on ? "true" : "false", FIN(s->shadow_v), FIN(s->shadow_vmax),
+        s->shadow_state == SHADOW_STOP ? "STOP" : s->shadow_state == SHADOW_LIMIT ? "LIMIT" : "OK",
+        s->shadow_limit_n, s->shadow_stop_n, FIN(s->shadow_lat), FIN(s->shadow_lon), s->shadow_reason);
 }
 
 static void json_escape(const char *in, char *out, size_t len)
@@ -246,6 +253,27 @@ static void handle(int fd, char *line)
             snprintf(m.a, sizeof(m.a), "%s", a); snprintf(m.b, sizeof(m.b), "%s", b);
             env_call(&m, sizeof(m), &st);
         } else g_bad_input++;
+    } else if (!strncmp(line, "PERC ", 5)) {
+        /* 9.1 perception cross-check from the car's camera: PERC <d_m|-1> <label> <conf> */
+        tmsg_perc_t m; tether_status_t st;
+        memset(&m, 0, sizeof(m));
+        m.hdr.type = TMSG_PERC;
+        char lab[64] = ""; int conf = 0, ok = 1;
+        if (sscanf(line + 5, "%lf %63s %d", &m.d_m, lab, &conf) != 3 || !isfinite(m.d_m) || m.d_m > 200.0 ||
+            conf < 0 || conf > 100 || !lab[0] || strlen(lab) > 15) ok = 0;
+        for (const char *c = lab; ok && *c; c++) if (!((*c >= 'a' && *c <= 'z') || *c == '_')) ok = 0;
+        if (ok) { m.conf = conf; snprintf(m.label, sizeof(m.label), "%s", lab); env_call(&m, sizeof(m), &st); }
+        else g_bad_input++;
+    } else if (!strncmp(line, "GPS ", 4)) {
+        /* 9.2 shadow mode, a real car's GPS fix: GPS <speed_mps> <lat> <lon> <acc_m> <hdg_deg|-1> */
+        tmsg_shadow_t m; tether_status_t st;
+        memset(&m, 0, sizeof(m));
+        m.hdr.type = TMSG_SHADOW;
+        if (sscanf(line + 4, "%lf %lf %lf %lf %lf", &m.v, &m.lat, &m.lon, &m.acc_m, &m.hdg_deg) == 5 &&
+            isfinite(m.v) && m.v >= 0.0 && m.v < 120.0 && isfinite(m.lat) && fabs(m.lat) <= 90.0 &&
+            isfinite(m.lon) && fabs(m.lon) <= 180.0 && isfinite(m.acc_m) && isfinite(m.hdg_deg))
+            env_call(&m, sizeof(m), &st);
+        else g_bad_input++;
     } else if (!strncmp(line, "INJECT ", 7)) {
         tmsg_inject_t m;
         memset(&m, 0, sizeof(m));
@@ -263,8 +291,9 @@ int main(int argc, char **argv)
     const char *host = "10.0.2.2";
     int port = 47000, uid = 0, opt;
     const char *ca = "/data/tether/keys/ca.crt", *cert = "/data/tether/keys/vehicle.crt";
-    const char *key = "/data/tether/keys/vehicle.key", *sname = "tether-station";
-    while ((opt = getopt(argc, argv, "s:p:U:A:C:K:N:")) != -1) {
+    const char *key = "/data/tether/keys/vehicle.key", *sname = "tether-station", *crl = NULL;   /* -R: CRL (PROTOCOL 8); none = unchanged */
+    while ((opt = getopt(argc, argv, "s:p:U:A:C:K:N:R:")) != -1) {
+        if (opt == 'R') crl = optarg;
         if (opt == 'A') ca = optarg;
         if (opt == 'C') cert = optarg;
         if (opt == 'K') key = optarg;
@@ -283,6 +312,11 @@ int main(int argc, char **argv)
     g_tc = tls_chan_new(host, port, ca, cert, key, sname);
     if (!g_tc) {
         tlog("FATAL: cannot load the TLS identity (%s, %s, %s); refusing to run an unauthenticated link", ca, cert, key);
+        sleep(5);
+        return 1;
+    }
+    if (crl && tls_chan_set_crl(g_tc, crl) != 0) {   /* a CRL was asked for but cannot be used: fail closed */
+        tlog("FATAL: cannot load the revocation list %s; refusing to run without the revocation check that was asked for", crl);
         sleep(5);
         return 1;
     }

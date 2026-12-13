@@ -26,6 +26,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -48,6 +49,7 @@ struct tls_chan {
     uint64_t last_rx_ms;
     int rx_timeout_ms;      /* 0 = off; link: 3000 (PONGs arrive every 100 ms) */
     char tls_info[64];
+    int crl_on;             /* revocation list loaded: a revoked or unverifiable station certificate is refused */
 };
 
 static uint64_t now_ms(void) { return tether_now_ns() / 1000000ull; }
@@ -84,6 +86,36 @@ fail:
     SSL_CTX_free(c->ctx);
     free(c);
     return NULL;
+}
+
+/* Optional revocation list (docs/PROTOCOL.md section 8). Once loaded, X509_V_FLAG_CRL_CHECK makes the station certificate
+ * fail verification if it is listed, if the CRL has expired, or if no CRL for the CA is available: fail closed. The file
+ * is read once, so a new CRL needs a restart. Returns 0 on success, -1 if it cannot be loaded (callers refuse to run). */
+int tls_chan_set_crl(tls_chan_t *c, const char *path)
+{
+    if (!c || !path) return -1;
+    X509_STORE *st = SSL_CTX_get_cert_store(c->ctx);
+    X509_LOOKUP *lu = st ? X509_STORE_add_lookup(st, X509_LOOKUP_file()) : NULL;
+    if (!lu || X509_load_crl_file(lu, path, X509_FILETYPE_PEM) < 1) { ssl_err("revocation list (CRL)"); return -1; }
+    X509_STORE_set_flags(st, X509_V_FLAG_CRL_CHECK);
+    c->crl_on = 1;
+    /* report its freshness at start-up: an expired CRL refuses every station handshake */
+    BIO *b = BIO_new_file(path, "r");
+    X509_CRL *crl = b ? PEM_read_bio_X509_CRL(b, NULL, NULL, NULL) : NULL;
+    const ASN1_TIME *nu = crl ? X509_CRL_get0_nextUpdate(crl) : NULL;
+    if (!nu) tlog("CRL %s loaded (no nextUpdate: never expires)", path);
+    else {
+        ASN1_TIME *now = ASN1_TIME_set(NULL, time(NULL));
+        int days = 0, secs = 0;
+        if (now && ASN1_TIME_diff(&days, &secs, now, nu) && (days > 0 || (days == 0 && secs > 0)))
+            tlog("CRL %s loaded, valid for another %d day(s)", path, days);
+        else
+            tlog("CRL %s is EXPIRED: every station certificate will be refused (fail closed) until a fresh CRL is installed and this process restarted", path);
+        ASN1_TIME_free(now);
+    }
+    X509_CRL_free(crl); BIO_free(b);
+    ERR_clear_error();
+    return 0;
 }
 
 static void drop(tls_chan_t *c, const char *why)
@@ -152,8 +184,15 @@ static void try_connect(tls_chan_t *c)
     if (hs != 1) {
         c->failures++;
         long vr = SSL_get_verify_result(ssl);
-        tlog("TLS handshake with %s:%d refused (%s)", c->host, c->port,
-             vr != X509_V_OK ? X509_verify_cert_error_string(vr) : "handshake failed");
+        if (vr == X509_V_ERR_CERT_REVOKED)
+            tlog("TLS handshake with %s:%d refused: the station certificate is REVOKED (listed in the CRL)", c->host, c->port);
+        else if (vr == X509_V_ERR_CRL_HAS_EXPIRED || vr == X509_V_ERR_UNABLE_TO_GET_CRL || vr == X509_V_ERR_CRL_NOT_YET_VALID ||
+                 vr == X509_V_ERR_CRL_SIGNATURE_FAILURE || vr == X509_V_ERR_UNABLE_TO_DECRYPT_CRL_SIGNATURE)
+            tlog("TLS handshake with %s:%d refused: revocation list unusable (%s): failing closed", c->host, c->port,
+                 X509_verify_cert_error_string(vr));
+        else
+            tlog("TLS handshake with %s:%d refused (%s)", c->host, c->port,
+                 vr != X509_V_OK ? X509_verify_cert_error_string(vr) : "handshake failed");
         ERR_clear_error();
         SSL_free(ssl); close(fd);
         return;

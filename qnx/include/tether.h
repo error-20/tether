@@ -207,6 +207,13 @@ typedef struct {
 
 /* v·t + v²/(2a) <= d   ->   v = a·(-t + sqrt(t² + 2d/a)) */
 double tether_vmax_for(double d_free, double t_lat_s, double a_brake);
+/* Perception cross-check: a detected object d_perc metres ahead bounds the free
+ * distance like an obstacle. Only ever tightens; returns true if it did. */
+bool tether_envelope_perception(const tether_profile_t *p, tether_env_out_t *out, double d_perc);
+/* Shadow mode: the verdict for a real car at v_real. d_perc < 0 = none. Returns
+ * SHADOW_OK / SHADOW_LIMIT / SHADOW_STOP and the permitted speed in *v_max. */
+int tether_shadow_eval(const tether_profile_t *p, double v_real, double d_perc,
+                       double lat_total_ms, bool lat_valid, double *v_max);
 /* StVFernLV Annex 1 no. 2.6.3 adapted speed (see docs/PROTOCOL.md 4.3). */
 double tether_regulatory_vmax(double v_cap, double lat_sum_ms);
 /* Stopping distance for v under total delay t and deceleration a. */
@@ -219,9 +226,13 @@ void tether_envelope_compute(const tether_profile_t *p, const tether_world_t *w,
 void tether_envelope_clamp(const tether_profile_t *p, const tether_vstate_t *s,
                            const tether_opcmd_t *op, tether_env_out_t *env,
                            tether_actuate_t *act);
-/* Deterministic MRM: controlled deceleration, holding the arc the car is on. */
-void tether_mrm_command(const tether_profile_t *p, const tether_vstate_t *s,
-                        tether_actuate_t *act);
+/* Deterministic MRM: controlled deceleration; stop in lane when the lane path
+ * is free, otherwise hold the arc the car is on. w may be NULL (hold the arc). */
+void tether_mrm_command(const tether_profile_t *p, const tether_world_t *w,
+                        const tether_vstate_t *s, tether_actuate_t *act);
+/* Curvature that keeps the car parallel to the road; false if not in a lane. */
+bool tether_lane_curvature(const tether_world_t *w, const tether_profile_t *p,
+                           const tether_vstate_t *s, double *k_out);
 
 /* ------------------------------------------------------------------ */
 /* SHA-256 + tamper-evident event chain                                */
@@ -287,6 +298,8 @@ enum {
     TMSG_LAT_REPORT,     /* -> latency  : sample (host emulation of write())       */
     TMSG_LAT_GET,        /* -> latency  : -  reply tether_latency_t (host emu)     */
     TMSG_GET_COV,        /* -> envelope : -  reply tether_covmap_t                 */
+    TMSG_PERC,           /* -> envelope : perception cross-check   reply env status */
+    TMSG_SHADOW,         /* -> envelope : real-car GPS fix (shadow) reply env status */
 };
 
 /* Pulse codes (_PULSE_CODE_MINAVAIL .. _PULSE_CODE_MAXAVAIL) */
@@ -318,6 +331,13 @@ typedef struct {
     double value;
 } tmsg_inject_t;
 
+/* Camera perception (docs/PROTOCOL.md 9): nearest object in the path, or d < 0 = path clear. */
+typedef struct { tmsg_hdr_t hdr; double d_m; int32_t conf; char label[16]; } tmsg_perc_t;
+/* Shadow mode: a GPS fix from a real car driven by a human. Never actuated. */
+typedef struct { tmsg_hdr_t hdr; double v, lat, lon, acc_m, hdg_deg; } tmsg_shadow_t;
+
+enum { SHADOW_OK = 0, SHADOW_LIMIT = 1, SHADOW_STOP = 2 };
+
 typedef struct {
     uint64_t t_ms;
     tether_vstate_t   veh;
@@ -335,6 +355,15 @@ typedef struct {
     uint32_t collisions;     /* contacts with obstacles or the approved-area boundary */
     double   lat_sum_ms;     /* measured g2g + command latency incl. constants (Annex 1 2.1.2) */
     double   v_adapt;        /* StVFernLV Annex 1 2.6.3 adapted speed, m/s (enforced) */
+    /* perception cross-check: only ever tightens the envelope */
+    uint8_t  perc_on, perc_tight;
+    double   perc_d;         /* m, < 0 = path clear */
+    char     perc_label[16];
+    /* shadow mode: what Tether would do to a real car (no actuation) */
+    uint8_t  shadow_on, shadow_state;
+    double   shadow_v, shadow_vmax, shadow_lat, shadow_lon;
+    uint32_t shadow_limit_n, shadow_stop_n;
+    char     shadow_reason[24];
 } tether_status_t;
 
 /* src_pid + lseq make retries idempotent: the recorder drops a replay. */

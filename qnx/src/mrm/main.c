@@ -6,7 +6,8 @@
  *   - the envelope requests one (heartbeat pulse carries mode MRM + reason), or
  *   - the envelope's heartbeat is missing for 50 ms (envelope crashed, hung or killed).
  * The MRM is deterministic: constant controlled deceleration to standstill,
- * steering held on the arc the car is on, hazard lights on, then hold the brake until
+ * stop in lane (follow the road while that path is free, otherwise hold the
+ * arc the car is on), hazard lights on, then hold the brake until
  * an operator re-arms through the envelope.
  *
  * SPDX-License-Identifier: Apache-2.0
@@ -36,6 +37,8 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
     tether_profile_t P;
     tether_profile_default(&P);
+    static tether_world_t W;                 /* road, approved area, obstacles: for the stop-in-lane path */
+    tether_world_default(&W);
     if (hb_timeout > 0) P.env_hb_timeout_ms = hb_timeout;
 
     rt_fifo(prio);
@@ -130,7 +133,7 @@ int main(int argc, char **argv)
         }
 
         tmsg_actuate_t a; memset(&a, 0, sizeof(a)); a.hdr.type = TMSG_ACTUATE;
-        tether_mrm_command(&P, &veh, &a.act);
+        tether_mrm_command(&P, &W, &veh, &a.act);
         if (tipc_send(veh_coid, &a, sizeof(a), &veh, sizeof(veh)) != 0) {
             if (errno == EPERM) tlog("vehicle refused MRM actuation (EPERM)");
             else { tipc_close(veh_coid); veh_coid = -1; }

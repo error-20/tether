@@ -21,13 +21,18 @@
  *   - duty is capped (MAX_DUTY) and slew-limited.
  * Logic is mirrored 1:1 by tools/esp32-sim.js (keep both in sync).
  *
- * Arduino-ESP32 core 2.x and 3.x. Board: "ESP32 Dev Module". Edit config.h first.
+ * Arduino-ESP32 core 2.x, 3.x and 4.x (compiled against 4.0.0; mbedTLS 4 needs PSA for the HMAC). Board: "ESP32 Dev Module". Edit config.h first.
  * NOT TESTED ON HARDWARE (written without a board to hand); see hardware/README.md.
  */
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <esp_system.h>
-#include "mbedtls/md.h"
+#include "mbedtls/version.h"
+#if MBEDTLS_VERSION_MAJOR >= 4
+#include "psa/crypto.h"             // Arduino-ESP32 core 4.x (mbedTLS 4): legacy mbedtls_md_hmac() is gone, use PSA
+#else
+#include "mbedtls/md.h"             // core 2.x / 3.x (mbedTLS 2.28 / 3.x)
+#endif
 #include <math.h>
 #include <string.h>
 #include <stdlib.h>
@@ -79,13 +84,15 @@ static bool     failsafe = true;    // start safe until the first packet arrives
 static float    duty = 0;           // 0..MAX_DUTY currently applied
 static bool     brakeOn = true;
 static float    servoDeg = SERVO_CENTER_DEG;
+#ifdef STEER_DC
 static int      steerDc = 0;        // -1 right, 0 centre, +1 left (STEER_DC only)
+#endif
 static bool     hazardLed = false;
 // bookkeeping
 static IPAddress senderIp; static uint16_t senderPort = 0; static bool haveSender = false;
 static uint32_t pktCount = 0, dropCount = 0, badCount = 0, lastStatusMs = 0, lastDbgMs = 0, lastLoopUs = 0;
 static uint32_t pktWin = 0, winStartMs = 0; static float pktRate = 0;
-static uint32_t maxGapMs = 0, prevRxMs = 0;
+static uint32_t maxGapMs = 0;
 // authentication (5.2)
 static uint8_t  authKey[32];
 static bool     keyOk = false;
@@ -110,23 +117,23 @@ static void motorWrite(bool brake, float d) {
   pwmWrite(PIN_MOT_PWM, CH_MOT, (uint32_t)(clampf(d, 0, 1) * full + 0.5f));
 }
 
+#ifndef STEER_DC
 static void servoWrite(float deg) {
   float us = SERVO_US_MIN + (SERVO_US_MAX - SERVO_US_MIN) * (deg / 180.0f);
   uint32_t full = (1u << SRV_BITS) - 1;
   pwmWrite(PIN_SERVO, CH_SERVO, (uint32_t)(us / 20000.0f * full + 0.5f));
 }
+#endif
 
-static void steerDcWrite(int dir) {
 #ifdef STEER_DC
+static void steerDcWrite(int dir) {
   const uint32_t full = (1u << MOT_BITS) - 1;
   int d = STEER_DC_INVERT ? -dir : dir;
   digitalWrite(PIN_STEER_IN1, d > 0 ? HIGH : LOW);
   digitalWrite(PIN_STEER_IN2, d < 0 ? HIGH : LOW);
   pwmWrite(PIN_STEER_PWM, CH_STEER, d == 0 ? 0 : (uint32_t)(STEER_DC_DUTY * full));
-#else
-  (void)dir;
-#endif
 }
+#endif
 
 // ---------------------------------------------------------------- authentication (docs/PROTOCOL.md 5.2)
 static int hexNib(char c) {
@@ -135,6 +142,9 @@ static int hexNib(char c) {
   if (c >= 'A' && c <= 'F') return c - 'A' + 10;
   return -1;
 }
+#if MBEDTLS_VERSION_MAJOR >= 4
+static psa_key_id_t psaKey = 0;
+#endif
 static bool loadKey() {
   const char* k = TETHER_ESP32_KEY;
   if (strlen(k) != 64) return false;
@@ -143,6 +153,15 @@ static bool loadKey() {
     if (h < 0 || l < 0) return false;
     authKey[i] = (uint8_t)(h * 16 + l);
   }
+#if MBEDTLS_VERSION_MAJOR >= 4
+  if (psa_crypto_init() != PSA_SUCCESS) return false;
+  psa_key_attributes_t at = PSA_KEY_ATTRIBUTES_INIT;
+  psa_set_key_type(&at, PSA_KEY_TYPE_HMAC);
+  psa_set_key_bits(&at, 256);
+  psa_set_key_usage_flags(&at, PSA_KEY_USAGE_SIGN_MESSAGE);
+  psa_set_key_algorithm(&at, PSA_ALG_HMAC(PSA_ALG_SHA_256));
+  if (psa_import_key(&at, authKey, 32, &psaKey) != PSA_SUCCESS) return false;
+#endif
   return true;
 }
 // mac32 = lowercase hex of the first 16 bytes of HMAC-SHA256(key, dom + "\n" [+ nonce + "\n"] + payload)
@@ -154,7 +173,12 @@ static bool hmac16(char dom, const char* nonceStr, const char* payload, size_t p
   if (nonceStr) { memcpy(msg + n, nonceStr, 8); n += 8; msg[n++] = '\n'; }
   memcpy(msg + n, payload, plen); n += plen;
   uint8_t out[32];
+#if MBEDTLS_VERSION_MAJOR >= 4
+  size_t outLen = 0;
+  if (psa_mac_compute(psaKey, PSA_ALG_HMAC(PSA_ALG_SHA_256), msg, n, out, sizeof out, &outLen) != PSA_SUCCESS || outLen != 32) return false;
+#else
   if (mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), authKey, 32, msg, n, out) != 0) return false;
+#endif
   static const char* hx = "0123456789abcdef";
   for (int i = 0; i < 16; i++) { mac32[2 * i] = hx[out[i] >> 4]; mac32[2 * i + 1] = hx[out[i] & 15]; }
   mac32[32] = 0;

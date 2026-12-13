@@ -36,6 +36,8 @@ body{overflow:hidden;touch-action:none;position:fixed;inset:0}
 #latAlert{display:none;margin:.25rem 0;font-size:.74rem;font-weight:800;color:#fff;background:#b91c1c;border-radius:.4rem;padding:.2rem .5rem;text-align:center;letter-spacing:.03em;animation:flash .8s infinite}
 #ant{display:none;margin-top:.3rem;font-size:.74rem;font-weight:800;color:#1a1000;background:var(--amber);border-radius:.4rem;padding:.2rem .5rem;text-align:center;letter-spacing:.04em}
 #inj{margin-top:.35rem;display:none;font-size:.74rem;font-weight:700;color:#201400;background:var(--amber);border-radius:.4rem;padding:.2rem .5rem;text-align:center}
+#sPerc{font-size:.76rem} #sPerc.tight{color:#fbbf24} #sPerc.ok{color:#6ee7a0}
+#shadowBox{display:none;margin-top:.35rem;padding-top:.3rem;border-top:1px solid rgba(255,255,255,.14)} #shadowBox .pill{display:inline-block;font-weight:800;letter-spacing:.06em;font-size:.78rem;border-radius:.4rem;padding:.1rem .5rem;color:#0a0f18}
 #left{position:fixed;left:.7rem;top:38%;width:11.5rem}
 #left .big{font-size:2.1rem;font-weight:800;font-family:var(--mono)} #left .big small{font-size:.9rem;color:var(--dim);font-weight:500}
 .fb{display:flex;align-items:center;gap:.4rem;font-size:.72rem;color:var(--dim);margin-top:.22rem}
@@ -81,6 +83,14 @@ body{overflow:hidden;touch-action:none;position:fixed;inset:0}
     <div class="row"><span>Vehicle link / video</span><b id="sVeh">--</b></div>
     <div class="row"><span>Control</span><b id="sOp">--</b></div>
     <div class="row"><span>Clock / cmd rate</span><b id="sClk">--</b></div>
+    <div class="row" title="Object detection on the camera phone. A cross-check: it can only make the vehicle more cautious. Monocular distance is approximate."><b id="sPerc">perception: --</b></div>
+    <div id="shadowBox">
+      <div class="row"><span>SHADOW (real car)</span><b><span class="pill" id="shState">--</span></b></div>
+      <div class="row"><span>Real speed</span><b id="shV">--</b></div>
+      <div class="row"><span>Tether v_max</span><b id="shVmax">--</b></div>
+      <div class="row"><span>Would limit / stop</span><b id="shN">--</b></div>
+      <div class="row"><span id="shWhy" style="color:#fbbf24;font-size:.74rem"></span></div>
+    </div>
   </div>
   <div id="banner"><div id="modePill">--</div><div id="modeSub"></div><div id="srcChip">SRC --</div></div>
   <div id="tr" class="panel">
@@ -328,6 +338,15 @@ function fbar(id, val, lim) {
   const el = $(id); el.querySelector('s').style.width = T.clamp((val || 0) / 100 * 100, 0, 100) + '%';
   el.querySelector('em').textContent = val == null ? '--' : Math.round(val); el.classList.toggle('lim', !!lim);
 }
+// protocol 9: perception cross-check + shadow mode, from TEL.perc / TEL.shadow
+function perceptionShadowHud() {
+  const pt = T.percText(tel.perc), pe = $('sPerc'); pe.textContent = pt.txt; pe.className = pt.cls;
+  const sh = tel.shadow, box = $('shadowBox'); box.style.display = sh && sh.on ? 'block' : 'none';
+  if (!sh || !sh.on) return;
+  const si = T.shadowState(sh.state), pill = $('shState'); pill.textContent = si.label; pill.style.background = si.color;
+  $('shV').textContent = T.kmh(sh.v).toFixed(0) + ' km/h'; $('shVmax').textContent = T.kmh(sh.v_max).toFixed(0) + ' km/h';
+  $('shN').textContent = (sh.limit_n || 0) + ' / ' + (sh.stop_n || 0); $('shWhy').textContent = sh.state === 'OK' ? '' : (sh.reason || '');
+}
 function hud() {
   const now = performance.now();
   const telOk = tel && now - conn.telAt < 1000;
@@ -341,8 +360,9 @@ function hud() {
   const inj = $('inj'); inj.style.display = injOn ? 'block' : 'none';
   if (injOn) inj.textContent = `INJECTED: +${Math.round(im.delay_ms)} ms ±${Math.round(im.jitter_ms)}  loss ${im.loss_pct}%`;
   $('lG').textContent = g2gLocal == null ? '--' : Math.round(g2gLocal) + ' ms';
-  if (!telOk) { drawGauge(0, 0, 'DISARMED'); $('modePill').textContent = tel ? 'NO TELEMETRY' : 'WAITING'; $('modePill').style.background = '#8b93a7'; $('modeSub').textContent = 'vehicle not sending telemetry'; $('arm').classList.remove('show'); return; }
+  if (!telOk) { $('shadowBox').style.display = 'none'; $('sPerc').textContent = 'perception: --'; $('sPerc').className = ''; drawGauge(0, 0, 'DISARMED'); $('modePill').textContent = tel ? 'NO TELEMETRY' : 'WAITING'; $('modePill').style.background = '#8b93a7'; $('modeSub').textContent = 'vehicle not sending telemetry'; $('arm').classList.remove('show'); return; }
   const L = tel.lat || {};
+  perceptionShadowHud();
   $('lG2').textContent = L.g2g == null ? '--' : Math.round(L.g2g) + ' ms' + (L.stale ? ' STALE' : '');
   $('lU').textContent = L.up == null ? '--' : Math.round(L.up) + ' ms';
   $('lT').textContent = L.total == null ? '--' : Math.round(L.total) + ' ms';

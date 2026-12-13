@@ -36,7 +36,14 @@ cp "$HERE/slm-tether.xml" "$HERE/tether-start.sh" "$HERE/station.conf" "$HERE/es
 ROOT="$(cd "$REPO/.." && pwd)"
 PKI="${PKI:-$ROOT/pki}"
 [ -f "$PKI/vehicle.crt" ] || "$ROOT/scripts/gen-pki.sh" "$PKI"
-for f in ca.crt vehicle.crt vehicle.key esp32.key; do
+# Revocation list (docs/PROTOCOL.md section 8): tether-link and tether-video get it with -R (slm-tether.xml) and, once it is
+# given, refuse a revoked OR expired/missing CRL (fail closed). An older pki/ is upgraded in place (empty CRL, certificates
+# unchanged); a CRL with under 7 days left is re-issued (30 days) so a fresh image is never born close to lock-out.
+[ -f "$PKI/ca.crl" ] || "$ROOT/scripts/gen-pki.sh" "$PKI" > /dev/null
+if ! openssl crl -in "$PKI/ca.crl" -noout -nextupdate | { read -r l; [ "$(date -u -d "${l#nextUpdate=}" +%s)" -gt "$(( $(date -u +%s) + 604800 ))" ]; }; then
+  echo "ca.crl expires within 7 days or is expired: re-issuing"; "$ROOT/scripts/gen-pki.sh" crl "$PKI"
+fi
+for f in ca.crt ca.crl vehicle.crt vehicle.key esp32.key; do
   [ -f "$PKI/$f" ] || { echo "missing $PKI/$f (run scripts/gen-pki.sh)"; exit 1; }
   cp "$PKI/$f" "$STAGE/$f"
 done
@@ -65,6 +72,7 @@ cat > "$VM/local/snippets/data_files.custom" <<EOF
 [uid=1103 gid=1103 perms=600] tether/keys/recorder.key=$STAGE/recorder.key
 [uid=1103 gid=1103 perms=600] tether/keys/esp32.key=$STAGE/esp32.key
 [uid=0 gid=1102 perms=644] tether/keys/ca.crt=$STAGE/ca.crt
+[uid=0 gid=1102 perms=644] tether/keys/ca.crl=$STAGE/ca.crl
 [uid=0 gid=1102 perms=644] tether/keys/vehicle.crt=$STAGE/vehicle.crt
 [uid=0 gid=0 perms=600] tether/keys/vehicle.key=$STAGE/vehicle.key
 [uid=0 gid=0 perms=755] tether/bin/tether-vehicle=$STAGE/tether-vehicle

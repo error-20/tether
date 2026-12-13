@@ -37,6 +37,7 @@ ap.add_argument("--slm", action="store_true", help="target restarts killed proce
 ap.add_argument("--pki", default="", help="directory with ca.crt station.crt station.key (docs/PROTOCOL.md 5.1)")
 ap.add_argument("--rogue-pki", default="", help="serve a certificate from this (foreign) PKI and assert the vehicle refuses it")
 ap.add_argument("--rogue-cert-name", default="", help="with --rogue-pki: 'vehicle' = present the real <pki>/vehicle.crt (wrong name)")
+ap.add_argument("--rogue-label", default="", help="with --rogue-pki: what the presented certificate is, for the log (e.g. a revoked certificate of the vehicle's own CA)")
 ap.add_argument("--rogue-seconds", type=float, default=8.0)
 args = ap.parse_args()
 
@@ -196,6 +197,7 @@ def pump(duration, hook=None):
 # ---- rogue-station mode: the vehicle must refuse a station it does not trust ---------------------------------
 if args.rogue_pki:
     what = "real-CA vehicle.crt presented as station certificate (wrong name)" if args.rogue_cert_name == "vehicle" else "certificate from a rogue CA"
+    if args.rogue_label: what = args.rogue_label
     log("rogue station:", what, "- listening, the vehicle must not connect")
     pump(args.rogue_seconds)
     ok = hs_ok == 0 and rx_bytes == 0 and not tel
@@ -247,7 +249,15 @@ for attempt in range(3):
 v, vmax = tel["v"], tel["v_max"]
 log(f"after 6 s full throttle: v={v*3.6:.1f} km/h v_max={vmax*3.6:.1f} km/h mode={tel['mode']} src={tel['src']}")
 check(v > 5, "vehicle accelerates under operator control")
-check(v <= vmax + 0.6, "speed stays within the envelope")
+# A latency spike (e.g. a host stall) lowers v_max at once; the car then brakes under the envelope's control.
+# Same rule as invariant I3 of the impairment matrix: back under the envelope within the braking allowance.
+within = v <= vmax + 0.6
+if not within and tel.get("src") == "ENVELOPE":
+    for _ in range(12):
+        pump(0.25)
+        if tel["v"] <= tel["v_max"] + 0.6: within = True; break
+    log(f"v_max dropped under the car's speed (lat {tel.get('lat', {}).get('total')} ms); envelope braked it back: {within}")
+check(within, "speed stays within the envelope (or returns under it within 3 s under envelope braking)")
 check(tel["mode"] in ("NORMAL", "LIMITED"), "mode NORMAL/LIMITED")
 
 # ---- latency: envelope tightens ----------------------------------------
@@ -495,6 +505,51 @@ if args.scenario in ("all", "adversarial"):
     for b in bad: lsend(f"HANDOVER test1 {b}")
     pump(1.5)
     check(tel.get("op") == "test1" and not has_event("HANDOVER", nh), f"(i) HANDOVER to a bad id is ignored (op={tel.get('op')!r})")
+    state.update(throttle=0.0)
+
+    # (j) perception cross-check (PROTOCOL 9.1): only ever tightens; stale or malformed input has no effect
+    check(fresh_start(), "(j) fresh start (perception)")
+    state.update(throttle=0.0); pump(1.5)
+    vm0 = tel.get("v_max", 0)
+    def perc_hook(line):
+        nxt = [0.0]
+        def h(now):
+            if now >= nxt[0]: nxt[0] = now + 0.2; lsend(line)
+        return h
+    pump(1.5, perc_hook("PERC 8.0 person 90"))
+    P = tel.get("perc", {})
+    check(P.get("on") and P.get("tight") and P.get("label") == "person" and tel.get("v_max", 99) < vm0 - 1.0,
+          f"(j) camera sees a person at 8 m: envelope tightened (v_max {vm0} -> {tel.get('v_max')}, perc={P})")
+    check(has_event("PERCEPTION_TIGHTEN"), "(j) PERCEPTION_TIGHTEN recorded")
+    pump(1.5, perc_hook("PERC -1 none 0"))
+    check(tel.get("perc", {}).get("on") and not tel.get("perc", {}).get("tight") and tel.get("v_max", 0) > vm0 - 0.5,
+          f"(j) path clear: no tightening (v_max {tel.get('v_max')})")
+    pump(1.5, perc_hook("PERC 5.0 car 80")); vtight = tel.get("v_max", 99); pump(1.5)
+    check(vtight < vm0 - 1.0 and not tel.get("perc", {}).get("on") and tel.get("v_max", 0) > vm0 - 0.5,
+          f"(j) perception older than 700 ms is ignored (v_max {vtight} -> {tel.get('v_max')})")
+    b0 = tel.get("bad_in", 0)
+    for bad_line in ("PERC nan person 90", "PERC 500 person 90", "PERC 8 Person! 90", "PERC 8 person 900", "PERC 8",
+                     "GPS nan 1 1 5 0", "GPS 10 95 1 5 0", "GPS -3 1 1 5 0", "GPS 10 1"):
+        lsend(bad_line)
+    pump(1.0)
+    check(tel.get("bad_in", 0) >= b0 + 9 and not tel.get("perc", {}).get("on") and not tel.get("shadow", {}).get("on"),
+          f"(j) malformed PERC / GPS lines are counted and ignored (bad_in {b0} -> {tel.get('bad_in')})")
+
+    # (k) shadow mode (PROTOCOL 9.2): a real car's GPS speed against the envelope; nothing is actuated
+    v_before = tel.get("v", 0)
+    pump(2.0, perc_hook("GPS 8.0 48.137154 11.576124 5 90"))
+    Sh = tel.get("shadow", {})
+    check(Sh.get("on") and Sh.get("state") == "OK" and abs(Sh.get("v", 0) - 8.0) < 0.01 and Sh.get("v_max", 0) > 8.0,
+          f"(k) shadow: 29 km/h is inside the envelope ({Sh})")
+    check(has_event("SHADOW_START"), "(k) SHADOW_START recorded")
+    pump(2.0, perc_hook("GPS 30.0 48.137154 11.576124 5 90"))
+    Sh = tel.get("shadow", {})
+    check(Sh.get("state") == "LIMIT" and Sh.get("limit_n", 0) >= 1 and has_event("SHADOW_WOULD_LIMIT"),
+          f"(k) shadow: 108 km/h would be limited ({Sh})")
+    check(abs(tel.get("v", 0) - v_before) < 0.3 and tel.get("mode") != "MRM",
+          f"(k) shadow never actuates: the simulated car is unaffected (v {v_before} -> {tel.get('v')}, mode {tel.get('mode')})")
+    pump(3.5)
+    check(not tel.get("shadow", {}).get("on") and has_event("SHADOW_END"), "(k) shadow ends 3 s after the last fix")
     state.update(throttle=0.0)
 
 # ---- kill the video process during an MRM: the MRM completes regardless ----
