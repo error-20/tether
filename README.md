@@ -31,7 +31,7 @@ The full loop is live: a phone camera streams to the operator's iPad, the iPad s
 | **Sees** | Camera perception on the car: an object detector on the phone's frames estimates the distance to the nearest person or vehicle in the path and tightens the free distance. |
 | **Shadows** | Shadow mode for a real car: a phone in a car driven by a human sends video, GPS position and speed. Tether measures the live latency and records every moment it would limit or stop the car. |
 | **Records** | Arming, handovers, interventions, stops and restarts in an HMAC-keyed SHA-256 hash chain. `tether-verify` finds the first altered line; `tools/trip-report.js` produces a printable, chain-verified report. |
-| **Survives** | Kill any process mid-drive and SLM restarts it. Kill the envelope controller and the stop executor notices within 50 ms and stops the car alone. |
+| **Survives** | Kill any process mid-drive and SLM restarts it. Kill the envelope controller and the stop executor's heartbeat watchdog takes over and stops the car alone: 150 ms on the QEMU image, 50 ms by default on vehicle hardware. |
 
 ## Why it stands out
 
