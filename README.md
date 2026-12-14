@@ -31,7 +31,22 @@ The full loop is live: a phone camera streams to the operator's iPad, the iPad s
 | **Sees** | Camera perception on the car: an object detector on the phone's frames estimates the distance to the nearest person or vehicle in the path and tightens the free distance. |
 | **Shadows** | Shadow mode for a real car: a phone in a car driven by a human sends video, GPS position and speed. Tether measures the live latency and records every moment it would limit or stop the car. |
 | **Records** | Arming, handovers, interventions, stops and restarts in an HMAC-keyed SHA-256 hash chain. `tether-verify` finds the first altered line; `tools/trip-report.js` produces a printable, chain-verified report. |
-| **Survives** | Kill any process mid-drive and SLM restarts it. Kill the envelope controller and the stop executor notices within 50 ms and stops the car alone. |
+| **Survives** | Kill any process mid-drive and SLM restarts it. Kill the envelope controller and the stop executor's heartbeat watchdog takes over and stops the car alone: 150 ms on the QEMU image, 50 ms by default on vehicle hardware. |
+
+## Tested on a real road
+
+Tether ran in shadow mode on a real vehicle in evening city traffic. A phone on the vehicle sent camera video and GPS over mobile data. At the remote station, Tether measured the delay live, found cars, a bus, motorcycles and people with their distances, and compared the vehicle's real speed with the speed it would permit. In shadow mode Tether only watches; it does not control the vehicle.
+
+| On the ride | Result |
+|---|---|
+| Real speed from GPS | up to 53 km/h |
+| "Would limit" decisions | 66 |
+| "Would stop" decisions | 33 |
+| From the event record | `real car at 42 km/h, Tether permits 10 km/h` |
+
+![The phone on the vehicle and Tether at the remote station, at the same moment](docs/img/real-road-shadow-mode.jpg)
+
+The [demo video](https://youtu.be/tV8rlhCgbvo) shows the ride from 0:23. To run it yourself: `scripts/tether.sh tunnel`, then open the printed camera link with `&shadow=1&perc=1` on a phone.
 
 ## Why it stands out
 
