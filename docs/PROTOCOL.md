@@ -100,11 +100,11 @@ TEL carries `collisions` (count since boot). The envelope checks every 10 ms whe
 
 ## 1b. UDP: QNX vehicle → physical RC car (ESP32), optional
 
-`tether-vehicle -e <esp32-ip>[:4210]` mirrors the simulated vehicle to a physical car at 50 Hz. QNX stays the safety unit; the ESP32 only executes.
+`tether-vehicle -e <esp32-ip>[:4210]` mirrors the vehicle model to a physical car at 50 Hz. QNX stays the safety unit; the ESP32 only executes.
 
 | Message | Meaning |
 |---|---|
-| `V <seq> <v_mps> <steer_rad> <hazard 0/1> <src>` | Target speed in m/s of the simulated car (0 to 22.2), front wheel angle in rad (positive = left, ±0.55), hazard lights, and who is in control (`OPERATOR`, `ENVELOPE`, `MRM`, `NONE`). |
+| `V <seq> <v_mps> <steer_rad> <hazard 0/1> <src>` | Target speed in m/s of the vehicle model (0 to 22.2), front wheel angle in rad (positive = left, ±0.55), hazard lights, and who is in control (`OPERATOR`, `ENVELOPE`, `MRM`, `NONE`). |
 
 ESP32 → QNX (to the source address, optional, 10 Hz): `S <seq_echo> <rssi_dbm> <battery_mv>`.
 
