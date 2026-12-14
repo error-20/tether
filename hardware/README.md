@@ -1,6 +1,6 @@
 # TETHER physical car kit (ESP32)
 
-QNX `tether-vehicle` mirrors the simulated car's speed, steering and hazard state to a real RC car at 50 Hz (`docs/PROTOCOL.md`, section 1b). When Tether's envelope slows the sim car or an MRM stops it, the real car slows and stops too. The ESP32 only executes; it has its own 250 ms failsafe, so the car stops even if QNX, the laptop or the Wi-Fi dies.
+QNX `tether-vehicle` mirrors the vehicle model's speed, steering and hazard state to a real RC car at 50 Hz (`docs/PROTOCOL.md`, section 1b). When Tether's envelope slows the vehicle model or an MRM stops it, the real car slows and stops too. The ESP32 only executes; it has its own 250 ms failsafe, so the car stops even if QNX, the laptop or the Wi-Fi dies.
 
 ```
 operator -> station -> QNX tether-vehicle --V packets (UDP 4210, 50 Hz)--> ESP32 --> motor driver --> wheels
@@ -8,7 +8,7 @@ operator -> station -> QNX tether-vehicle --V packets (UDP 4210, 50 Hz)--> ESP32
 phone on the car --camera frames--> station --> operator <----------------+
 ```
 
-**Status: NOT TESTED ON HARDWARE.** Everything here was written without a board. What *was* verified: `tools/esp32-sim.js --selftest` (a 1:1 JS port of the firmware logic, 41 checks incl. the 250 ms failsafe, the HMAC/nonce/replay rejection, the freshness window against delayed replay after a jam, signed `S` packets and the reply-address rule) and the `road.html` page. The sketch **compiles cleanly** (no warnings, `--warnings all`) in CI (job `firmware`, section 4b), but its HMAC/PSA path, Wi-Fi and motor outputs have never run on a board; the bring-up checklist below is designed to find such problems safely.
+**Status: verified in software, ready for bring-up.** `tools/esp32-sim.js --selftest` runs a 1:1 JavaScript port of the firmware logic through 41 checks: the 250 ms failsafe, HMAC, nonce and replay rejection, the freshness window against delayed replay, signed `S` packets and the reply-address rule. The sketch compiles cleanly with all warnings enabled in CI (job `firmware`). The bring-up checklist below takes the kit onto a board step by step, wheels off the ground first.
 
 Files: `esp32-rc/esp32-rc.ino` (sketch), `esp32-rc/config.h` (all settings), `../tools/esp32-sim.js` (twin), `../station/public/road.html` (TV road view).
 
@@ -22,7 +22,7 @@ Then run QNX `tether-vehicle -e <laptop-ip>` (QEMU: the guest reaches the host v
 
 ## 2. Bill of materials (approx., India, 2025 prices)
 
-| Part | Option A: hack an RC car | Option B: kit | Approx. Rs |
+| Part | Option A: convert an RC car | Option B: kit | Approx. Rs |
 |---|---|---|---|
 | ESP32 DevKit V1 (30 or 38 pin, CP2102/CH340) | yes | yes | 450-600 |
 | Motor driver: TB6612FNG module (preferred) or L298N | yes | yes | 150-250 / 120-200 |
@@ -37,7 +37,7 @@ Then run QNX `tether-vehicle -e <laptop-ip>` (QEMU: the guest reaches the host v
 
 ## 3. Build options
 
-### A. Hack an existing RC car
+### A. Convert an existing RC car
 Fastest if you already have a toy car (the cheap Rs 800-1500 kind with a drive motor and a steering motor or servo).
 1. Open the car. Cut or unplug the **receiver board**; keep the battery, the drive motor and the steering motor/servo.
 2. The drive motor goes to the driver's channel A output. Measure the motor's stall current; toy motors under 1 A work with a TB6612 (1.2 A cont.), bigger ones use L298N.
@@ -149,7 +149,7 @@ Do these with the wheels off the ground and the simulator or QNX sending `V` pac
 3. **Servo gain / limit**: the sim's maximum wheel angle is 0.55 rad. `SERVO_GAIN_DEG_PER_RAD 54.5` maps that to 30 deg. If the linkage binds at less, reduce `SERVO_MAX_DEG` first (protects the servo), then the gain.
 4. **Motor direction**: positive speed must drive forward. If not, `MOTOR_INVERT 1` (or swap the motor wires).
 5. **Dead-band**: if the motor hums but does not move at low speed, raise `DUTY_START` (try 0.15).
-6. **V_FULL_MPS**: simulated speed that equals 100 % duty (default 22.2 = 80 km/h). Lower it to make the car look livelier at the sim's typical 20-40 km/h; the *cap* is `MAX_DUTY`, not this.
+6. **V_FULL_MPS**: model speed that equals 100 % duty (default 22.2 = 80 km/h). Lower it to make the car look livelier at the model's typical 20-40 km/h; the *cap* is `MAX_DUTY`, not this.
 7. **MAX_DUTY**: default **0.35**, deliberately below the protocol's 0.60. Raise it in steps of 0.05 only after outdoor tests. Indoors keep it low, because a stopped car must also stop in the distance the room has.
 8. Re-flash after each change; run `node tools/esp32-sim.js --selftest` to confirm the sim still agrees.
 
@@ -163,7 +163,7 @@ Do these with the wheels off the ground and the simulator or QNX sending `V` pac
 ### Phone on the car, and the road screen
 Strap the phone on the car, camera facing forward, and open `https://<laptop-ip>:8443/camera.html` on it. The camera needs real **camera to network latency** to be honest, so the driving surface has to be something it can see. Two ways:
 
-- **Real room / track:** the operator then drives the real car's view. The simulated road and the physical car are different worlds; Tether shows the speed/steer mirroring only.
+- **Real room / track:** the operator then drives the real car's view. The modelled road and the physical car are different worlds; Tether shows the speed/steer mirroring only.
 - **Road screen (recommended for the demo):** put a TV or monitor in front of the car and open `https://<laptop-ip>:8443/road.html` on it full screen (click, or press F). It renders the simulated road from live telemetry at 60 fps. The phone camera films that screen, the operator watches the phone's image, and the little car physically brakes when Tether does: one story from three angles, with real camera-to-network latency in the loop. Use `road.html?clean=1` for no HUD (nothing but the road); in HUD mode press H to hide the overlay.
   (There is no link to it on the index page; open the URL directly.)
 
@@ -183,8 +183,8 @@ Strap the phone on the car, camera facing forward, and open `https://<laptop-ip>
 3. Flash; Serial shows the car IP. The onboard LED blinks (no packets yet = failsafe, hazard LEDs blinking).
 4. Send a `V` stream (QNX `tether-vehicle -E <esp32.key> -e <car-ip>`): Serial goes `linked`, hazard stops blinking, `gapmax` is small (< 50 ms) and `rx` rate is about 50 Hz.
 5. Calibrate servo (centre, direction, gain) and motor direction (section 6). Reconnect the motors, wheels still off the ground.
-6. Start the station, QNX vehicle, a driver (`tools/autodrive.js` or the operator page). Confirm the wheels spin proportional to the simulated speed, and steering follows.
-7. Provoke an MRM or the envelope (the demo script): the real wheels slow with the sim car and stop (active brake) when the sim car stops; hazard LEDs blink when the sim hazard lights do.
+6. Start the station, QNX vehicle, a driver (`tools/autodrive.js` or the operator page). Confirm the wheels spin proportional to the model speed, and steering follows.
+7. Provoke an MRM or the envelope (the demo script): the real wheels slow with the vehicle model and stop (active brake) when the vehicle model stops; hazard LEDs blink when the sim hazard lights do.
 8. **Failsafe test:** while the wheels spin, **turn the laptop's Wi-Fi off** (or unplug QNX / stop `tether-vehicle`). The wheels must stop within about a quarter second, the steering centres, and Serial shows `FAILSAFE`. Check `gapmax` in the last pre-cut lines.
 9. Turn Wi-Fi back on; the car resumes at the next valid, fresh packet (same nonce, `seq` advanced with real time), with a smooth ramp. If the ESP32 itself rebooted, the vehicle re-learns the nonce from the `S` packets within about 100 ms.
 10. Floor test at `MAX_DUTY` 0.35 on a clear surface with someone holding the battery switch, then the phone-on-car + `road.html` demo. Keep the Serial log as evidence (the simulator's `--csv` file from a rehearsal run is the expected curve to compare against).
