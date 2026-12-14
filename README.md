@@ -4,6 +4,8 @@
 
 [![ci](https://github.com/error-20/tether/actions/workflows/ci.yml/badge.svg)](https://github.com/error-20/tether/actions/workflows/ci.yml) [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) ![QNX](https://img.shields.io/badge/QNX%20OS-8.0-red) ![tests](https://img.shields.io/badge/tests-149%20unit%20%2B%20end--to--end-success)
 
+**[▶ Watch the demo video (2:25)](https://youtu.be/tV8rlhCgbvo)**: Tether in shadow mode on a real road, then the seven processes on QNX and the fault tests.
+
 ## The problem
 
 Remote driving is legal on German public roads since December 2025 (StVFernLV). The driver sits kilometres away, sees the road late (camera, encode, network, display), and their commands arrive late. At 50 km/h, 300 ms of delay is 4.2 m driven blind. When the network degrades, the car cannot wait for a human to notice.
